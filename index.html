@@ -380,6 +380,7 @@ const DEFAULT_SETTINGS = {
   currency: "RM",
   currencies: ["RM","USD","SGD","CNY","EUR","GBP","IDR"],
   paymentMethods: ["Cash","Bank Transfer","Cheque","Online","Cash Deposit"],
+  cashMethods: ["Cash"],   // payment methods counted as physical cash in hand; every other method counts as bank
   pinHash: "",   // salted SHA-256 of the 4-digit PIN (never the PIN itself)
   pinSalt: "",
   docTypes: {
@@ -607,6 +608,38 @@ function cashBalanceFor(currency){
   return state.cashMovements.filter(m=>!m.voided && (m.currency||state.settings.currency)===currency)
     .reduce((s,m)=> s + (m.direction==='in' ? Number(m.amount) : -Number(m.amount)), 0);
 }
+function isCashMethod(method){ return (state.settings.cashMethods || ['Cash']).includes(method || 'Cash'); }
+// Splits the running cash movement balance into physical cash vs bank (everything not marked as cash in Settings).
+function cashSplitFor(currency){
+  currency = currency || state.settings.currency;
+  const out = { cash:0, bank:0 };
+  state.cashMovements.filter(m=>!m.voided && (m.currency||state.settings.currency)===currency).forEach(m=>{
+    const v = (m.direction==='in' ? 1 : -1) * Number(m.amount);
+    if(isCashMethod(m.method)) out.cash += v; else out.bank += v;
+  });
+  return out;
+}
+// Stock on hand valued at weighted-average purchase cost (from non-voided Purchase Bills in base currency).
+function inventoryValueFor(currency){
+  currency = currency || state.settings.currency;
+  const cost = {}; // sku -> {amt, qty}
+  state.documents.filter(d=>d.type==='PINV' && !d.voided && docCurrency(d)===currency).forEach(d=>{
+    (d.items||[]).forEach(it=>{
+      if(!it.itemCode) return;
+      const k = skuKey(it.itemCode, it.grade, it.color);
+      if(!cost[k]) cost[k] = {amt:0, qty:0};
+      cost[k].amt += lineAmount(it); cost[k].qty += Number(it.qty)||0;
+    });
+  });
+  let value = 0, unpriced = 0;
+  allSkusInUse().forEach(s=>{
+    const qty = stockOnHand(s.sku);
+    if(qty <= 0.0001) return;
+    const c = cost[s.sku];
+    if(c && c.qty > 0) value += qty * (c.amt / c.qty); else unpriced++;
+  });
+  return { value, unpriced };
+}
 function cashBalancesByCurrency(){
   const ccys = [...new Set(state.cashMovements.filter(m=>!m.voided).map(m=>m.currency||state.settings.currency))];
   const out = {};
@@ -791,17 +824,50 @@ function dashboardHTML(){
   const otherCcyDocs = state.documents.filter(d=>!d.voided && docCurrency(d)!==base && MONEY_DOC_TYPES.includes(d.type)).length;
   const overdueDocs = state.documents.filter(d=>d.type==='INV' && !d.voided && docStatus(d)==='overdue' && docCurrency(d)===base);
   const overdueTotal = overdueDocs.reduce((s,d)=>s+docTotals(d).total - docPaidAmount(d),0);
-  const cashBalance = cashBalanceFor(base);
+  const split = cashSplitFor(base);
+  const cashEquiv = split.cash + split.bank;
+  const inv = inventoryValueFor(base);
+  const totalAssets = cashEquiv + totalRecv + inv.value;
+  const netAssets = totalAssets - totalPay;
   const thisMonth = pnlForYear(new Date().getFullYear())[new Date().getMonth()];
   const recent = [...state.documents, ...state.payments].filter(d=>!d.voided).sort((a,b)=>b.date.localeCompare(a.date) || (b.createdAt-a.createdAt)).slice(0,8);
+  const col = n => n<0 ? 'var(--danger)' : 'var(--success)';
+  const line = (label, amount, opts={}) => `<div style="display:flex;justify-content:space-between;gap:12px;padding:${opts.bold?'9px 0 2px':'5px 0'};${opts.bold?'border-top:1px solid var(--border);margin-top:4px;font-weight:700;':''}${opts.indent?'padding-left:14px;color:var(--text-soft);':''}"><span>${label}</span><span style="font-variant-numeric:tabular-nums;${opts.color?'color:'+opts.color+';':''}">${fmtMoney(amount, base)}</span></div>`;
 
   return `
+  <div class="stat-grid" style="margin-bottom:12px;">
+    <div class="stat-card" style="cursor:pointer" data-nav="cash"><div class="stat-label">Cash in hand (${base})</div><div class="stat-value" style="color:${col(split.cash)}">${fmtMoney(split.cash)}</div></div>
+    <div class="stat-card" style="cursor:pointer" data-nav="cash"><div class="stat-label">Bank (${base})</div><div class="stat-value" style="color:${col(split.bank)}">${fmtMoney(split.bank)}</div></div>
+    <div class="stat-card" style="cursor:pointer;background:var(--accent-soft);border-color:var(--accent-soft);" data-nav="cash"><div class="stat-label">Cash equivalents (${base})</div><div class="stat-value" style="color:${col(cashEquiv)}">${fmtMoney(cashEquiv)}</div></div>
+    <div class="stat-card"><div class="stat-label">Total assets (${base})</div><div class="stat-value" style="color:${col(totalAssets)}">${fmtMoney(totalAssets)}</div></div>
+  </div>
   <div class="stat-grid">
     <div class="stat-card"><div class="stat-label">Total Receivables (${base})</div><div class="stat-value receivable">${fmtMoney(totalRecv)}</div></div>
     <div class="stat-card"><div class="stat-label">Total Payables (${base})</div><div class="stat-value payable">${fmtMoney(totalPay)}</div></div>
     <div class="stat-card"><div class="stat-label">Overdue Invoices (${base})</div><div class="stat-value overdue">${fmtMoney(overdueTotal)}</div></div>
-    <div class="stat-card" style="cursor:pointer" data-nav="cash"><div class="stat-label">Cash & Bank Balance (${base})</div><div class="stat-value" style="color:${cashBalance<0?'var(--danger)':'var(--success)'}">${fmtMoney(cashBalance)}</div></div>
-    <div class="stat-card" style="cursor:pointer" data-nav="reports"><div class="stat-label">Net Profit — this month (${base})</div><div class="stat-value" style="color:${thisMonth.netProfit<0?'var(--danger)':'var(--success)'}">${fmtMoney(thisMonth.netProfit)}</div></div>
+    <div class="stat-card" style="cursor:pointer" data-nav="reports"><div class="stat-label">Net Profit — this month (${base})</div><div class="stat-value" style="color:${col(thisMonth.netProfit)}">${fmtMoney(thisMonth.netProfit)}</div></div>
+  </div>
+  <div class="card" style="margin-bottom:14px;">
+    <div class="card-title">Financial position</div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:8px 36px;margin-top:8px;font-size:13.5px;">
+      <div>
+        <div style="font-size:11.5px;color:var(--text-faint);font-weight:600;letter-spacing:.02em;margin-bottom:2px;">ASSETS</div>
+        ${line('Cash in hand', split.cash, {indent:true})}
+        ${line('Bank', split.bank, {indent:true})}
+        ${line('Cash equivalents', cashEquiv)}
+        ${line('Accounts receivable', totalRecv)}
+        ${line('Inventory (at average cost)', inv.value)}
+        ${line('Total assets', totalAssets, {bold:true})}
+      </div>
+      <div>
+        <div style="font-size:11.5px;color:var(--text-faint);font-weight:600;letter-spacing:.02em;margin-bottom:2px;">LIABILITIES &amp; NET</div>
+        ${line('Accounts payable', totalPay)}
+        ${line('Total liabilities', totalPay, {bold:true})}
+        <div style="height:10px"></div>
+        ${line('Net assets (assets − liabilities)', netAssets, {bold:true, color:col(netAssets)})}
+      </div>
+    </div>
+    <div class="hint" style="margin-top:12px;">${base} only. "Cash in hand" is money moved by methods marked as cash in Settings → Payment methods; everything else counts as bank. Inventory is valued at the average price on your Purchase Bills${inv.unpriced>0?` — ${inv.unpriced} stock item${inv.unpriced===1?'':'s'} with no purchase bill on record ${inv.unpriced===1?'is':'are'} left out`:''}. Fixed assets, loans and shareholder capital aren't tracked here.</div>
   </div>
   ${otherCcyDocs>0? `<div class="hint" style="margin-bottom:14px;">+ ${otherCcyDocs} document(s) in other currencies — see Statement of Account or Aging Report per party for those balances.</div>`:''}
   <div class="card">
@@ -1349,6 +1415,12 @@ function settingsHTML(){
     <div class="hint" style="margin-bottom:10px;">Used when recording a receipt/payment, a bulk knock-off, or a Cash Movement entry.</div>
     <div class="chip-list" id="methodChips">${paymentMethods().map((m,i)=>`<div class="chip">${escapeHtml(m)}<button data-rm-method="${i}">${icon('x')}</button></div>`).join('')}</div>
     <div class="add-chip-row"><input id="newMethod" placeholder="Add method e.g. Cash Deposit"><button class="btn btn-sm" id="addMethodBtn">Add</button></div>
+    <div style="margin-top:16px;"><label>Counts as cash in hand</label>
+      <div class="hint" style="margin:0 0 8px;">Tick the methods that are physical cash. Everything else (bank transfer, cheque, online, cash deposit…) is counted as bank on the Dashboard.</div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px 18px;">
+        ${paymentMethods().map(m=>`<label style="display:inline-flex;align-items:center;gap:7px;margin:0;font-weight:500;color:var(--text);cursor:pointer;"><input type="checkbox" class="cash-method-cb" data-method="${escapeAttr(m)}" ${isCashMethod(m)?'checked':''} style="width:auto;"> ${escapeHtml(m)}</label>`).join('')}
+      </div>
+    </div>
     <button class="btn btn-primary" id="saveMethodsBtn" style="margin-top:16px;">Save payment methods</button>
   </div>
 
@@ -2375,6 +2447,11 @@ function attachGlobalHandlers(){
     if(!state.settings.paymentMethods) state.settings.paymentMethods = paymentMethods().slice();
     state.settings.paymentMethods.splice(+el.dataset.rmMethod,1);
     render();
+  }));
+  document.querySelectorAll('.cash-method-cb').forEach(el=>el.addEventListener('change',()=>{
+    const list = new Set(state.settings.cashMethods || ['Cash']);
+    if(el.checked) list.add(el.dataset.method); else list.delete(el.dataset.method);
+    state.settings.cashMethods = [...list];
   }));
   const saveMethodsBtn = document.getElementById('saveMethodsBtn');
   if(saveMethodsBtn) saveMethodsBtn.onclick = async ()=>{ await saveSettings(); toast('Payment methods saved'); render(); };
