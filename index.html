@@ -97,6 +97,7 @@
   }
   input:focus,select:focus,textarea:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft);}
   label{font-size:12px;color:var(--text-soft);font-weight:600;display:block;margin-bottom:5px;}
+  td.num{white-space:nowrap;}
   .field{margin-bottom:14px;}
   .row{display:flex;gap:12px;}
   .row > .field{flex:1;}
@@ -343,7 +344,7 @@
    access is controlled by Row Level Security policies on the table, not by hiding this key. */
    const SUPABASE_URL = "https://rxeclgzywxpoegadrnik.supabase.co";        // e.g. "https://abcdefgh.supabase.co"
 const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJ4ZWNsZ3p5d3hwb2VnYWRybmlrIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTA1MTY1MTksImV4cCI6MjEwNjA5MjUxOX0.hHzGh-dX_vFbz9th_Ayoq3KqVHkzdKlymL8xKvEiMjY"; // e.g. "eyJhbGciOi..."
-const SUPABASE_CONFIGURED  = !SUPABASE_URL.includes('YOUR_SUPABASE') && !SUPABASE_ANON_KEY.includes('YOUR_SUPABASE');
+const SUPABASE_CONFIGURED= !SUPABASE_URL.includes('YOUR_SUPABASE') && !SUPABASE_ANON_KEY.includes('YOUR_SUPABASE');
 const sb = SUPABASE_CONFIGURED ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY) : null;
 
 /* ================= Defaults ================= */
@@ -1209,15 +1210,16 @@ function newCalcDraft(bill){
   const qty = bill ? (bill.items||[]).filter(i=>i.itemCode==='RUC').reduce((t,i)=>t+(Number(i.qty)||0),0) : 0;
   const amt = bill ? (bill.items||[]).filter(i=>i.itemCode==='RUC').reduce((t,i)=>t+lineAmount(i),0) : 0;
   return { id:uid(), name: bill? (bill.number+' — '+partyName(bill.partyId)) : 'New batch', billId: bill?bill.id:'',
-    buyGrams: qty||0, buyCost: amt||0, extraCost:0, rows:[{grade:'',grams:0,price:0}] };
+    buyGrams: qty||0, buyCost: amt||0, extraCost:0, rows:[{grade:'',color:'',grams:0,price:0}] };
 }
 function calcResult(c){
-  const rows = c.rows.map(r=>({...r, rev:(Number(r.grams)||0)*(Number(r.price)||0)}));
-  const sorted = rows.reduce((t,r)=>t+(Number(r.grams)||0),0), rev = rows.reduce((t,r)=>t+r.rev,0);
+  // Grams entered per grade are the final air-dried (dry) weights you expect to sell.
+  const rows = c.rows.map(r=>{ const g = Number(r.grams)||0; return {...r, g, rev: g*(Number(r.price)||0)}; });
+  const dry = rows.reduce((t,r)=>t+r.g,0), rev = rows.reduce((t,r)=>t+r.rev,0);
   const cost = (Number(c.buyCost)||0)+(Number(c.extraCost)||0), buy = Number(c.buyGrams)||0;
   const profit = rev-cost;
-  return { rows, sorted, rev, cost, buy, loss:buy-sorted, yieldPct: buy? sorted/buy*100:0, profit, margin: rev? profit/rev*100:0,
-    costPerG: buy? cost/buy:0, blended: sorted? rev/sorted:0, breakEven: sorted? cost/sorted:0 };
+  return { rows, dry, rev, cost, buy, lossG: buy-dry, lossPct: buy? (buy-dry)/buy*100:0,
+    profit, margin: rev? profit/rev*100:0, costPerG: buy? cost/buy:0, costPerDry: dry? cost/dry:0, blended: dry? rev/dry:0 };
 }
 function calcHTML(){
   if(!calcDraft) calcDraft = newCalcDraft(route.params.billId ? state.documents.find(d=>d.id===route.params.billId) : null);
@@ -1225,6 +1227,7 @@ function calcHTML(){
   const rucBills = state.documents.filter(d=>d.type==='PINV' && !d.voided && (d.items||[]).some(i=>i.itemCode==='RUC')).sort((a,b)=>b.date.localeCompare(a.date));
   const col = n=>n<0?'var(--danger)':'var(--success)';
   const grades = gradesForCode('RUC');
+  const colors = state.settings.itemCatalog.colors||[];
   const saved = state.rucCalcs.slice().sort((a,b)=>(b.savedAt||0)-(a.savedAt||0));
   return `
   <div class="card">
@@ -1237,18 +1240,20 @@ function calcHTML(){
       <div class="field"><label>Purchase cost (${base})</label><input id="calc_buyCost" type="number" step="0.01" value="${c.buyCost}"></div>
       <div class="field"><label>Other costs — cleaning, labour, transport (${base})</label><input id="calc_extraCost" type="number" step="0.01" value="${c.extraCost}"></div>
     </div>
-    <div class="hint">Cost per gram bought: <b>${base} ${r.costPerG.toFixed(3)}</b></div>
+    <div class="hint">Enter the grams per grade <b>after air-drying</b>. The gap versus grams bought is your water loss.</div>
+    <div class="hint" style="margin-top:4px;">Cost per gram bought: <b>${base} ${r.costPerG.toFixed(3)}</b></div>
   </div>
   <div class="card" style="padding:0;">
     <div style="padding:14px 16px 0;"><div class="card-title" style="margin:0;">Sorted grades &amp; selling price</div></div>
-    <div class="table-scroll"><table class="stack"><thead><tr><th>Grade</th><th class="num">Grams</th><th class="num">Selling price / g</th><th class="num">Revenue</th><th class="num">% of sorted</th><th></th></tr></thead>
+    <div class="table-scroll"><table class="stack"><thead><tr><th>Grade</th><th>Color</th><th class="num">Grams (dry)</th><th class="num">Selling price / g</th><th class="num">Revenue</th><th class="num">% of total</th><th></th></tr></thead>
     <tbody>${r.rows.map((x,i)=>`<tr>
       <td><select class="calc-grade" data-i="${i}"><option value="">—</option>${grades.map(g=>`<option ${g===x.grade?'selected':''}>${escapeHtml(g)}</option>`).join('')}${x.grade&&!grades.includes(x.grade)?`<option selected>${escapeHtml(x.grade)}</option>`:''}</select></td>
+      <td><select class="calc-color" data-i="${i}"><option value="">—</option>${colors.map(g=>`<option ${g===x.color?'selected':''}>${escapeHtml(g)}</option>`).join('')}${x.color&&!colors.includes(x.color)?`<option selected>${escapeHtml(x.color)}</option>`:''}</select></td>
       <td class="num"><input class="calc-grams" id="calc_g_${i}" data-i="${i}" type="number" step="0.01" value="${x.grams}" style="text-align:right"></td>
       <td class="num"><input class="calc-price" id="calc_p_${i}" data-i="${i}" type="number" step="0.001" value="${x.price}" style="text-align:right"></td>
-      <td class="num">${fmtMoney(x.rev,base)}</td><td class="num">${r.sorted? (x.grams/r.sorted*100).toFixed(1)+'%':'—'}</td>
+      <td class="num">${fmtMoney(x.rev,base)}</td><td class="num">${r.dry? (x.g/r.dry*100).toFixed(1)+'%':'—'}</td>
       <td><button class="btn btn-sm btn-ghost calc-rm" data-i="${i}">${icon('x')}</button></td></tr>`).join('')}
-    <tr style="font-weight:700;border-top:2px solid var(--border);"><td>Total sorted</td><td class="num">${r.sorted.toFixed(2)}</td><td class="num">${r.blended.toFixed(3)} <span class="hint" style="display:inline">avg</span></td><td class="num">${fmtMoney(r.rev,base)}</td><td></td><td></td></tr></tbody></table></div>
+    <tr style="font-weight:700;border-top:2px solid var(--border);"><td>Total</td><td></td><td class="num">${r.dry.toFixed(2)}</td><td class="num">${r.blended.toFixed(3)} <span class="hint" style="display:inline">avg</span></td><td class="num">${fmtMoney(r.rev,base)}</td><td></td><td></td></tr></tbody></table></div>
     <div style="padding:12px 16px;"><button class="btn btn-sm" id="calcAddRow">${icon('plus')} Add grade</button></div>
   </div>
   <div class="stat-grid" style="margin-top:14px;">
@@ -1258,11 +1263,12 @@ function calcHTML(){
     <div class="stat-card"><div class="stat-label">Margin</div><div class="stat-value" style="color:${col(r.profit)}">${r.margin.toFixed(1)}%</div></div>
   </div>
   <div class="card" style="margin-top:14px;font-size:13.5px;">
-    <div style="display:flex;justify-content:space-between;padding:4px 0;"><span>Yield (sorted ÷ bought)</span><b>${r.yieldPct.toFixed(1)}%</b></div>
-    <div style="display:flex;justify-content:space-between;padding:4px 0;"><span>Unsorted / loss grams (bought − sorted)</span><b style="color:${r.loss<-0.005?'var(--danger)':'inherit'}">${r.loss.toFixed(2)} g${r.loss<-0.005?' — sorted more than bought!':''}</b></div>
-    <div style="display:flex;justify-content:space-between;padding:4px 0;"><span>Break-even average selling price / g (on sorted grams)</span><b>${base} ${r.breakEven.toFixed(3)}</b></div>
-    <div style="display:flex;justify-content:space-between;padding:4px 0;"><span>Profit per gram bought</span><b>${base} ${(r.buy? r.profit/r.buy:0).toFixed(3)}</b></div>
-    <div class="hint" style="margin-top:8px;">An estimate only — it assumes every sorted gram sells at the price you entered. Loss grams (moisture, impurities) are already reflected because cost is spread over fewer sellable grams.</div>
+    <div style="display:flex;justify-content:space-between;gap:12px;padding:4px 0;"><span>Grams bought → grams after drying</span><b>${r.buy.toFixed(2)} g → ${r.dry.toFixed(2)} g</b></div>
+    <div style="display:flex;justify-content:space-between;gap:12px;padding:4px 0;"><span>Water loss (bought − dry)</span><b><span style="color:${r.lossG<-0.005?'var(--danger)':'inherit'}">${r.lossG.toFixed(2)} g (${r.lossPct.toFixed(1)}%)${r.lossG<-0.005?' — more than bought!':''}</span></b></div>
+    <div style="display:flex;justify-content:space-between;gap:12px;padding:4px 0;"><span>Cost per gram bought</span><b>${base} ${r.costPerG.toFixed(3)}</b></div>
+    <div style="display:flex;justify-content:space-between;gap:12px;padding:4px 0;"><span><u>Actual cost per dry gram</u> (total cost ÷ dry grams)</span><b>${base} ${r.costPerDry.toFixed(3)}</b></div>
+    <div style="display:flex;justify-content:space-between;gap:12px;padding:4px 0;"><span>Profit per gram bought</span><b>${base} ${(r.buy? r.profit/r.buy:0).toFixed(3)}</b></div>
+    <div class="hint" style="margin-top:8px;">An estimate only — assumes every gram sells at the price you entered. You pay for the weight bought, so water loss raises your real cost per gram.</div>
   </div>
   <div style="display:flex;gap:8px;margin-top:14px;flex-wrap:wrap;"><button class="btn btn-primary" id="calcSave">Save this scenario</button><button class="btn" id="calcNew">New blank</button></div>
   ${saved.length?`<div class="card" style="padding:0;margin-top:18px;"><div style="padding:14px 16px 4px;"><div class="card-title" style="margin:0;">Saved scenarios</div></div>
@@ -1273,14 +1279,15 @@ function calcHTML(){
 function attachCalcHandlers(){
   const c = calcDraft; if(!c) return;
   const bind = (id,key,num)=>{ const el = document.getElementById(id); if(el) el.oninput = e=>{ c[key] = num? Number(e.target.value)||0 : e.target.value; if(num) render(); }; };
-  bind('calc_name','name',false); bind('calc_buyGrams','buyGrams',true); bind('calc_buyCost','buyCost',true); bind('calc_extraCost','extraCost',true);
+  bind('calc_name','name',false); bind('calc_buyGrams','buyGrams',true); bind('calc_buyCost','buyCost',true); bind('calc_extraCost','extraCost',true); 
   const bill = document.getElementById('calc_bill'); if(bill) bill.onchange = e=>{ const b = state.documents.find(d=>d.id===e.target.value);
     if(b){ const n = newCalcDraft(b); c.billId=b.id; c.buyGrams=n.buyGrams; c.buyCost=n.buyCost; c.name=n.name; } else c.billId=''; render(); };
   document.querySelectorAll('.calc-grams').forEach(el=>el.oninput = e=>{ c.rows[+el.dataset.i].grams = Number(e.target.value)||0; render(); });
   document.querySelectorAll('.calc-price').forEach(el=>el.oninput = e=>{ c.rows[+el.dataset.i].price = Number(e.target.value)||0; render(); });
+  document.querySelectorAll('.calc-color').forEach(el=>el.onchange = e=>{ c.rows[+el.dataset.i].color = e.target.value; });
   document.querySelectorAll('.calc-grade').forEach(el=>el.onchange = e=>{ c.rows[+el.dataset.i].grade = e.target.value; });
-  document.querySelectorAll('.calc-rm').forEach(el=>el.onclick = ()=>{ c.rows.splice(+el.dataset.i,1); if(!c.rows.length) c.rows.push({grade:'',grams:0,price:0}); render(); });
-  const add = document.getElementById('calcAddRow'); if(add) add.onclick = ()=>{ c.rows.push({grade:'',grams:0,price:0}); render(); };
+  document.querySelectorAll('.calc-rm').forEach(el=>el.onclick = ()=>{ c.rows.splice(+el.dataset.i,1); if(!c.rows.length) c.rows.push({grade:'',color:'',grams:0,price:0}); render(); });
+  const add = document.getElementById('calcAddRow'); if(add) add.onclick = ()=>{ c.rows.push({grade:'',color:'',grams:0,price:0}); render(); };
   const save = document.getElementById('calcSave'); if(save) save.onclick = async ()=>{
     const copy = JSON.parse(JSON.stringify(c)); copy.savedAt = Date.now();
     const i = state.rucCalcs.findIndex(x=>x.id===c.id); if(i>=0) state.rucCalcs[i]=copy; else state.rucCalcs.push(copy);
@@ -1670,7 +1677,7 @@ function settingsHTML(){
       <div class="field"><label>Confirm new admin PIN</label><input id="apin_confirm" type="password" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="••••"></div>
     </div>
     <div style="display:grid;gap:6px;margin:8px 0 14px;">
-      ${ADMIN_ACTIONS.map(([k,l])=>`<label style="display:flex;gap:8px;align-items:center;font-size:13.5px;"><input type="checkbox" class="admin-protect-cb" data-k="${k}" ${adminProtected(k)?'checked':''}> ${l}</label>`).join('')}
+      ${ADMIN_ACTIONS.map(([k,l])=>`<label style="display:flex;gap:10px;align-items:center;justify-content:flex-start;text-align:left;margin:0;font-size:13.5px;font-weight:500;color:var(--text);cursor:pointer;"><input type="checkbox" class="admin-protect-cb" data-k="${k}" ${adminProtected(k)?'checked':''} style="width:auto;flex:none;margin:0;"><span>${l}</span></label>`).join('')}
     </div>
     <button class="btn btn-primary" id="saveAdminPinBtn">Save admin PIN & protection</button>
   </div>
