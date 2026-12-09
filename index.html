@@ -341,9 +341,9 @@
    Fill these in with your own Supabase project's values (Project Settings → API).
    SUPABASE_ANON_KEY is safe to expose in client-side code — it's the public key,
    access is controlled by Row Level Security policies on the table, not by hiding this key. */
-   const SUPABASE_URL = "https://rxeclgzywxpoegadrnik.supabase.co";        // e.g. "https://abcdefgh.supabase.co"
-const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJ4ZWNsZ3p5d3hwb2VnYWRybmlrIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTA1MTY1MTksImV4cCI6MjEwNjA5MjUxOX0.hHzGh-dX_vFbz9th_Ayoq3KqVHkzdKlymL8xKvEiMjY"; // e.g. "eyJhbGciOi..."
-const SUPABASE_CONFIGURED =  !SUPABASE_URL.includes('YOUR_SUPABASE') && !SUPABASE_ANON_KEY.includes('YOUR_SUPABASE');
+const SUPABASE_URL = "YOUR_SUPABASE_URL";        // e.g. "https://abcdefgh.supabase.co"
+const SUPABASE_ANON_KEY = "YOUR_SUPABASE_ANON_KEY"; // e.g. "eyJhbGciOi..."
+const SUPABASE_CONFIGURED = !SUPABASE_URL.includes('YOUR_SUPABASE') && !SUPABASE_ANON_KEY.includes('YOUR_SUPABASE');
 const sb = SUPABASE_CONFIGURED ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY) : null;
 
 /* ================= Defaults ================= */
@@ -381,6 +381,8 @@ const DEFAULT_SETTINGS = {
   currencies: ["RM","USD","SGD","CNY","EUR","GBP","IDR"],
   paymentMethods: ["Cash","Bank Transfer","Cheque","Online","Cash Deposit"],
   cashMethods: ["Cash"],   // payment methods counted as physical cash in hand; every other method counts as bank
+  adminPinHash: "", adminPinSalt: "",  // separate admin PIN for risky actions
+  adminProtect: { bulkPay:true, singlePay:true, voidDoc:true, voidPayment:true, voidCash:true, editCash:true, deleteParty:true, stockAdjust:true },
   pinHash: "",   // salted SHA-256 of the 4-digit PIN (never the PIN itself)
   pinSalt: "",
   docTypes: {
@@ -402,7 +404,7 @@ const DOC_LABELS = { QT:'Quotation', PO:'Purchase Order', DO:'Delivery Order', I
 const MONEY_DOC_TYPES = ['INV','CN','DN','PINV']; // QT, PO, DO are non-monetary / pre-conversion documents
 
 /* ================= State & storage ================= */
-let state = { settings:null, parties:[], documents:[], payments:[], stockMovements:[], recurring:[], cashMovements:[], counterPreview:{}, loaded:false };
+let state = { settings:null, parties:[], documents:[], payments:[], stockMovements:[], recurring:[], cashMovements:[], rucCalcs:[], counterPreview:{}, loaded:false };
 
 async function dbGet(key){
   try{
@@ -418,8 +420,8 @@ async function dbSet(key, value){
   }catch(e){ console.error('dbSet', key, e); toast('Could not save — check your connection'); }
 }
 async function loadAll(){
-  const [s,p,d,pay,sm,rc,cm] = await Promise.all([
-    dbGet('settings'), dbGet('parties'), dbGet('documents'), dbGet('payments'), dbGet('stockMovements'), dbGet('recurring'), dbGet('cashMovements')
+  const [s,p,d,pay,sm,rc,cm,rcalc] = await Promise.all([
+    dbGet('settings'), dbGet('parties'), dbGet('documents'), dbGet('payments'), dbGet('stockMovements'), dbGet('recurring'), dbGet('cashMovements'), dbGet('rucCalcs')
   ]);
   state.settings = s ? deepMerge(JSON.parse(JSON.stringify(DEFAULT_SETTINGS)), s) : JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
   state.parties = p || [];
@@ -428,6 +430,7 @@ async function loadAll(){
   state.stockMovements = sm || [];
   state.recurring = rc || [];
   state.cashMovements = cm || [];
+  state.rucCalcs = rcalc || [];
   state.loaded = true;
 }
 function deepMerge(base, override){
@@ -440,6 +443,9 @@ function deepMerge(base, override){
   return override!==undefined? override : base;
 }
 async function saveSettings(){ await dbSet('settings', state.settings); }
+// Used by the Settings chip editors: show the change at once, then persist it, so a refresh
+// (or a realtime update from a teammate) can never wipe an edit that was only staged in memory.
+async function commitSettings(){ render(); await saveSettings(); }
 async function saveParties(){ await dbSet('parties', state.parties); }
 async function saveDocuments(){ await dbSet('documents', state.documents); }
 async function savePayments(){ await dbSet('payments', state.payments); }
@@ -555,6 +561,11 @@ function badgeClass(status){
 }
 function partyName(id){ const p = state.parties.find(p=>p.id===id); return p? p.name : '—'; }
 function partyById(id){ return state.parties.find(p=>p.id===id); }
+// A–Z (case-insensitive, numbers sorted naturally) so dropdowns are easy to scan.
+function sortedParties(list){
+  return (list||state.parties).slice().sort((a,b)=>(a.name||'').localeCompare(b.name||'', undefined, {sensitivity:'base', numeric:true}));
+}
+function defaultSoaPartyId(){ return (sortedParties()[0]||{}).id; }
 
 function isFromDO(doc){
   if(!doc.linkedFrom) return false;
@@ -619,26 +630,45 @@ function cashSplitFor(currency){
   });
   return out;
 }
-// Stock on hand valued at weighted-average purchase cost (from non-voided Purchase Bills in base currency).
-function inventoryValueFor(currency){
+// Stock on hand valued per item code + grade (colours are combined):
+//  • price = weighted-average purchase price of that grade over the last 30 days (Purchase Bills, base currency);
+//  • if that grade wasn't bought in the last 30 days → the most recent purchase price on record;
+//  • no purchase ever → unpriced (left out of the value).
+function inventoryValuationRows(currency){
   currency = currency || state.settings.currency;
-  const cost = {}; // sku -> {amt, qty}
+  const today = todayStr();
+  const from = new Date(today+'T00:00:00'); from.setDate(from.getDate()-30);
+  const fromStr = from.toISOString().slice(0,10);
+  const buys = {}; // code|grade -> [{date, createdAt, qty, amt}]
   state.documents.filter(d=>d.type==='PINV' && !d.voided && docCurrency(d)===currency).forEach(d=>{
     (d.items||[]).forEach(it=>{
-      if(!it.itemCode) return;
-      const k = skuKey(it.itemCode, it.grade, it.color);
-      if(!cost[k]) cost[k] = {amt:0, qty:0};
-      cost[k].amt += lineAmount(it); cost[k].qty += Number(it.qty)||0;
+      const qty = Number(it.qty)||0; if(!it.itemCode || qty<=0) return;
+      const k = (it.itemCode||'')+'|'+(it.grade||'');
+      (buys[k] = buys[k]||[]).push({date:d.date||'', createdAt:d.createdAt||0, qty, amt:lineAmount(it)});
     });
   });
-  let value = 0, unpriced = 0;
-  allSkusInUse().forEach(s=>{
-    const qty = stockOnHand(s.sku);
-    if(qty <= 0.0001) return;
-    const c = cost[s.sku];
-    if(c && c.qty > 0) value += qty * (c.amt / c.qty); else unpriced++;
+  const qtyBy = {};
+  allSkusInUse().forEach(sk=>{
+    const q = stockOnHand(sk.sku); const k = (sk.itemCode||'')+'|'+(sk.grade||'');
+    if(!qtyBy[k]) qtyBy[k] = {code:sk.itemCode, grade:sk.grade||'', unit:sk.unit||'g', qty:0};
+    qtyBy[k].qty += q;
   });
-  return { value, unpriced };
+  return Object.keys(qtyBy).map(k=>{
+    const r = qtyBy[k]; const list = (buys[k]||[]).slice().sort((x,y)=>(x.date.localeCompare(y.date))||(x.createdAt-y.createdAt));
+    let price = 0, basis = 'none', basisDate = '';
+    const recent = list.filter(x=>x.date>=fromStr && x.date<=today);
+    if(recent.length){
+      const q = recent.reduce((t,x)=>t+x.qty,0), m = recent.reduce((t,x)=>t+x.amt,0);
+      price = q>0 ? m/q : 0; basis = '30-day avg'; basisDate = recent[recent.length-1].date;
+    } else if(list.length){
+      const l = list[list.length-1]; price = l.amt/l.qty; basis = 'last purchase'; basisDate = l.date;
+    }
+    return {...r, price, basis, basisDate, value: r.qty>0.0001 ? r.qty*price : 0};
+  }).filter(r=>Math.abs(r.qty)>0.0001).sort((a,b)=>itemName(a.code).localeCompare(itemName(b.code)) || a.grade.localeCompare(b.grade));
+}
+function inventoryValueFor(currency){
+  const rows = inventoryValuationRows(currency);
+  return { value: rows.reduce((t,r)=>t+r.value,0), unpriced: rows.filter(r=>r.qty>0.0001 && r.basis==='none').length, rows };
 }
 function cashBalancesByCurrency(){
   const ccys = [...new Set(state.cashMovements.filter(m=>!m.voided).map(m=>m.currency||state.settings.currency))];
@@ -686,7 +716,7 @@ function partyBalance(partyId, kind, currency){
 /* ================= Router ================= */
 let route = { page: 'dashboard', params:{} };
 let sidebarOpen = false;
-function nav(page, params={}){ route = {page, params}; sidebarOpen = false; render(); if(page==='settings') refreshCounterPreviews(); }
+function nav(page, params={}){ if(page==='calc' && params.billId) calcDraft=null; route = {page, params}; sidebarOpen = false; render(); if(page==='settings') refreshCounterPreviews(); }
 
 function render(){
   const app = document.getElementById('app');
@@ -722,6 +752,8 @@ function sidebarHTML(){
     {key:'soa', label:'Statement of Account', icon:icon('list')},
     {key:'aging', label:'Aging Report', icon:icon('clock')},
     {key:'reports', label:'Profit & Loss', icon:icon('chart')},
+    {key:'stdreports', label:'Reports', icon:icon('list')},
+    {key:'calc', label:'RUC Calculator', icon:icon('box')},
     {key:'cash', label:'Cash Movement', icon:icon('cash')},
     {key:'stock', label:'Stock', icon:icon('box')},
     {key:'recurring', label:'Recurring Invoices', icon:icon('repeat')},
@@ -783,6 +815,8 @@ function topbarHTML(){
     soa:['Statement of Account','Running balance per customer or supplier'],
     aging:['Aging Report','Outstanding balances by how overdue they are'],
     reports:['Profit & Loss','Monthly and annual profit, and purchase quantity by item code'],
+    stdreports:['Reports','Sales, purchases, margin, debtors/creditors, cash flow, tax and stock — for any date range'],
+    calc:['RUC Calculator','Sort a raw-nest purchase into grades and estimate the profit'],
     cash:['Cash Movement','Track cash in and cash out, separate from customer/supplier documents'],
     stock:['Stock','Simple inventory tracking by item, grade and color'],
     recurring:['Recurring Invoices','Auto-generate invoices on a schedule for retainer clients'],
@@ -804,6 +838,8 @@ function pageHTML(){
   if(route.page==='soa') return soaHTML();
   if(route.page==='aging') return agingHTML();
   if(route.page==='reports') return reportsHTML();
+  if(route.page==='stdreports') return stdReportsHTML();
+  if(route.page==='calc') return calcHTML();
   if(route.page==='cash') return cashHTML();
   if(route.page==='stock') return stockHTML();
   if(route.page==='recurring') return recurringHTML();
@@ -827,8 +863,7 @@ function dashboardHTML(){
   const split = cashSplitFor(base);
   const cashEquiv = split.cash + split.bank;
   const inv = inventoryValueFor(base);
-  const totalAssets = cashEquiv + totalRecv + inv.value;
-  const netAssets = totalAssets - totalPay;
+  const totalAssets = cashEquiv + inv.value + totalRecv - totalPay; // cash equivalent + inventory + receivable − payable
   const thisMonth = pnlForYear(new Date().getFullYear())[new Date().getMonth()];
   const recent = [...state.documents, ...state.payments].filter(d=>!d.voided).sort((a,b)=>b.date.localeCompare(a.date) || (b.createdAt-a.createdAt)).slice(0,8);
   const col = n => n<0 ? 'var(--danger)' : 'var(--success)';
@@ -851,23 +886,17 @@ function dashboardHTML(){
     <div class="card-title">Financial position</div>
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:8px 36px;margin-top:8px;font-size:13.5px;">
       <div>
-        <div style="font-size:11.5px;color:var(--text-faint);font-weight:600;letter-spacing:.02em;margin-bottom:2px;">ASSETS</div>
+        <div style="font-size:11.5px;color:var(--text-faint);font-weight:600;letter-spacing:.02em;margin-bottom:2px;">TOTAL ASSETS = CASH EQUIVALENT + INVENTORY + RECEIVABLE − PAYABLE</div>
         ${line('Cash in hand', split.cash, {indent:true})}
         ${line('Bank', split.bank, {indent:true})}
         ${line('Cash equivalents', cashEquiv)}
-        ${line('Accounts receivable', totalRecv)}
-        ${line('Inventory (at average cost)', inv.value)}
-        ${line('Total assets', totalAssets, {bold:true})}
-      </div>
-      <div>
-        <div style="font-size:11.5px;color:var(--text-faint);font-weight:600;letter-spacing:.02em;margin-bottom:2px;">LIABILITIES &amp; NET</div>
-        ${line('Accounts payable', totalPay)}
-        ${line('Total liabilities', totalPay, {bold:true})}
-        <div style="height:10px"></div>
-        ${line('Net assets (assets − liabilities)', netAssets, {bold:true, color:col(netAssets)})}
+        ${line('+ Inventory (market-cost estimate)', inv.value)}
+        ${line('+ Accounts receivable', totalRecv)}
+        ${line('− Accounts payable', -totalPay)}
+        ${line('Total assets', totalAssets, {bold:true, color:col(totalAssets)})}
       </div>
     </div>
-    <div class="hint" style="margin-top:12px;">${base} only. "Cash in hand" is money moved by methods marked as cash in Settings → Payment methods; everything else counts as bank. Inventory is valued at the average price on your Purchase Bills${inv.unpriced>0?` — ${inv.unpriced} stock item${inv.unpriced===1?'':'s'} with no purchase bill on record ${inv.unpriced===1?'is':'are'} left out`:''}. Fixed assets, loans and shareholder capital aren't tracked here.</div>
+    <div class="hint" style="margin-top:12px;">${base} only. "Cash in hand" is money moved by methods marked as cash in Settings → Payment methods; everything else counts as bank. Total assets = cash equivalents + inventory + receivables − payables. Inventory = stock on hand × the grade's average purchase price over the last 30 days (or its last purchase price if not bought in 30 days; see Stock page)${inv.unpriced>0?` — ${inv.unpriced} stock item${inv.unpriced===1?'':'s'} with no purchase bill on record ${inv.unpriced===1?'is':'are'} left out`:''}. Fixed assets, loans and shareholder capital aren't tracked here.</div>
   </div>
   ${otherCcyDocs>0? `<div class="hint" style="margin-bottom:14px;">+ ${otherCcyDocs} document(s) in other currencies — see Statement of Account or Aging Report per party for those balances.</div>`:''}
   <div class="card">
@@ -1017,7 +1046,7 @@ function soaLedgerSection(partyId, kind, title){
   </div>`;
 }
 function soaHTML(){
-  const partyId = route.params.partyId || (state.parties[0] && state.parties[0].id);
+  const partyId = route.params.partyId || defaultSoaPartyId();
   const party = partyById(partyId);
   if(!party) return emptyState('No parties yet','Add a customer or supplier first, then come back to view their statement.');
   const arSection = soaLedgerSection(partyId, 'AR', 'Receivable ledger (they owe you)');
@@ -1026,7 +1055,7 @@ function soaHTML(){
   <div class="toolbar">
     <div class="filters">
       <select id="soaPartySelect">
-        ${state.parties.slice().sort((a,b)=>a.name.localeCompare(b.name)).map(p=>`<option value="${p.id}" ${p.id===partyId?'selected':''}>${escapeHtml(p.name)}</option>`).join('')}
+        ${sortedParties().map(p=>`<option value="${p.id}" ${p.id===partyId?'selected':''}>${escapeHtml(p.name)}</option>`).join('')}
       </select>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;">
@@ -1041,6 +1070,227 @@ function soaHTML(){
   </div>
   ${(!arSection && !apSection) ? `<div class="card" style="margin-top:14px;">${emptyState('No transactions yet','Invoices, credit/debit notes, bills and payments for this party will appear here.')}</div>` : arSection + apSection}`;
 }
+
+/* ================= Standard Reports ================= */
+const REPORT_LIST = [
+  ['sales_party','Sales by customer'],
+  ['sales_grade','Sales by item & grade'],
+  ['purch_party','Purchases by supplier'],
+  ['purch_grade','Purchases by item & grade'],
+  ['margin_grade','Gross margin by grade (sell vs buy price)'],
+  ['debtors','Debtors listing (who owes you)'],
+  ['creditors','Creditors listing (who you owe)'],
+  ['receipts','Receipts & payments register'],
+  ['cashflow','Cash flow by category & method'],
+  ['tax','Tax (SST) summary'],
+  ['stockval','Stock valuation']
+];
+let rptKind = 'sales_party';
+let rptFrom = new Date().getFullYear()+'-01-01';
+let rptTo = todayStr();
+function inRange(d){ return d && d>=rptFrom && d<=rptTo; }
+// Returns {cols:[{h,t}], rows:[[...]], foot:[...]|null, note}; t = 't' text, 'm' money, 'q' qty, 'p' price(3dp), 'pc' percent
+function buildReport(kind){
+  const base = state.settings.currency;
+  const docs = state.documents.filter(d=>!d.voided && docCurrency(d)===base && inRange(d.date));
+  const sign = d => d.type==='CN' ? -1 : 1;
+  const sum = (rows,i)=>rows.reduce((t,r)=>t+(Number(r[i])||0),0);
+  const withFoot = (cols, rows, footIdx)=>{ const foot = cols.map((c,i)=> i===0?'Total': footIdx.includes(i)? sum(rows,i) : ''); return {cols, rows, foot}; };
+  const byParty = types=>{
+    const m = {}; docs.filter(d=>types.includes(d.type)).forEach(d=>{ const t = docTotals(d); const k = d.partyId||'';
+      (m[k] = m[k]||{n:0,sub:0,tax:0,tot:0}); m[k].n++; m[k].sub += sign(d)*t.subtotal; m[k].tax += sign(d)*t.tax; m[k].tot += sign(d)*t.total; });
+    return Object.keys(m).map(k=>[partyName(k), m[k].n, m[k].sub, m[k].tax, m[k].tot]).sort((a,b)=>b[4]-a[4]);
+  };
+  const byGrade = types=>{
+    const m = {}; docs.filter(d=>types.includes(d.type)).forEach(d=>(d.items||[]).forEach(it=>{
+      if(!it.itemCode) return; const k = it.itemCode+'|'+(it.grade||''); (m[k] = m[k]||{code:it.itemCode,grade:it.grade||'',qty:0,amt:0});
+      m[k].qty += sign(d)*(Number(it.qty)||0); m[k].amt += sign(d)*lineAmount(it); }));
+    return m;
+  };
+  if(kind==='sales_party'){ const cols=[{h:'Customer',t:'t'},{h:'Docs',t:'q0'},{h:'Subtotal',t:'m'},{h:'Tax',t:'m'},{h:'Total',t:'m'}]; const rows=byParty(['INV','DN','CN']); const r=withFoot(cols,rows,[1,2,3,4]); r.note='Invoices + debit notes − credit notes, excluding voided.'; return r; }
+  if(kind==='purch_party'){ const cols=[{h:'Supplier',t:'t'},{h:'Bills',t:'q0'},{h:'Subtotal',t:'m'},{h:'Tax',t:'m'},{h:'Total',t:'m'}]; const rows=byParty(['PINV']); return withFoot(cols,rows,[1,2,3,4]); }
+  if(kind==='sales_grade' || kind==='purch_grade'){
+    const m = byGrade(kind==='sales_grade'?['INV','DN','CN']:['PINV']);
+    const rows = Object.values(m).map(x=>[itemName(x.code)+' ('+x.code+')', x.grade||'—', x.qty, x.qty? x.amt/x.qty:0, x.amt]).sort((a,b)=>b[4]-a[4]);
+    const cols=[{h:'Item',t:'t'},{h:'Grade',t:'t'},{h:'Qty',t:'q'},{h:'Avg price/unit',t:'p'},{h:'Amount',t:'m'}];
+    return withFoot(cols,rows,[2,4]);
+  }
+  if(kind==='margin_grade'){
+    const s = byGrade(['INV','DN','CN']), p = byGrade(['PINV']);
+    const keys = [...new Set([...Object.keys(s),...Object.keys(p)])];
+    const rows = keys.map(k=>{ const a=s[k]||{qty:0,amt:0}, b=p[k]||{qty:0,amt:0}; const code=(s[k]||p[k]).code, grade=(s[k]||p[k]).grade;
+      const sp = a.qty? a.amt/a.qty:0, bp = b.qty? b.amt/b.qty:0; const gp = a.qty && b.qty ? (sp-bp)*a.qty : 0;
+      return [itemName(code)+' ('+code+')', grade||'—', a.qty, sp, b.qty, bp, a.qty&&b.qty? (sp-bp):0, gp, sp&&b.qty? (sp-bp)/sp*100:0]; }).sort((a,b)=>b[7]-a[7]);
+    const cols=[{h:'Item',t:'t'},{h:'Grade',t:'t'},{h:'Sold qty',t:'q'},{h:'Avg sell/unit',t:'p'},{h:'Bought qty',t:'q'},{h:'Avg buy/unit',t:'p'},{h:'Margin/unit',t:'p'},{h:'Est. gross profit',t:'m'},{h:'Margin %',t:'pc'}];
+    const r = withFoot(cols,rows,[2,4,7]); r.note='Estimate only: (avg sell price − avg buy price) × qty sold, per grade, for the dates chosen. Raw nests bought as one mixed grade and sold sorted will not match by grade — use the RUC Calculator for that.'; return r;
+  }
+  if(kind==='debtors' || kind==='creditors'){
+    const k = kind==='debtors'?'AR':'AP';
+    const rows = state.parties.map(p=>[p.name, partyBalance(p.id,k,base)]).filter(r=>Math.abs(r[1])>0.004).sort((a,b)=>b[1]-a[1]);
+    const r = withFoot([{h:kind==='debtors'?'Customer':'Supplier',t:'t'},{h:'Outstanding',t:'m'}],rows,[1]);
+    r.note = 'As at today (date range does not apply).'; return r;
+  }
+  if(kind==='receipts'){
+    const rows = state.payments.filter(p=>!p.voided && (p.currency||base)===base && inRange(p.date)).sort((a,b)=>a.date.localeCompare(b.date))
+      .map(p=>[fmtDate(p.date), p.number, p.type==='RCT'?'Receipt':'Payment', partyName(p.partyId), p.method||'', p.type==='RCT'?p.amount:0, p.type==='PMT'?p.amount:0]);
+    return withFoot([{h:'Date',t:'t'},{h:'Number',t:'t'},{h:'Type',t:'t'},{h:'Party',t:'t'},{h:'Method',t:'t'},{h:'Received',t:'m'},{h:'Paid',t:'m'}],rows,[5,6]);
+  }
+  if(kind==='cashflow'){
+    const m = {}; state.cashMovements.filter(c=>!c.voided && (c.currency||base)===base && inRange(c.date)).forEach(c=>{
+      const k = (c.category||'Uncategorised'); (m[k]=m[k]||{in:0,out:0}); if(c.direction==='in') m[k].in += Number(c.amount); else m[k].out += Number(c.amount); });
+    const rows = Object.keys(m).map(k=>[k, m[k].in, m[k].out, m[k].in-m[k].out]).sort((a,b)=>b[1]+b[2]-a[1]-a[2]);
+    const r = withFoot([{h:'Category',t:'t'},{h:'Money in',t:'m'},{h:'Money out',t:'m'},{h:'Net',t:'m'}],rows,[1,2,3]);
+    const meth = {}; state.cashMovements.filter(c=>!c.voided && (c.currency||base)===base && inRange(c.date)).forEach(c=>{ const k=c.method||'Cash'; meth[k]=(meth[k]||0)+(c.direction==='in'?1:-1)*Number(c.amount); });
+    r.note = 'Net by method: '+(Object.keys(meth).map(k=>k+' '+fmtMoney(meth[k],base)).join(' · ')||'—'); return r;
+  }
+  if(kind==='tax'){
+    const out = docs.filter(d=>['INV','DN','CN'].includes(d.type)), inn = docs.filter(d=>d.type==='PINV');
+    const t = (list)=>list.reduce((a,d)=>({sub:a.sub+sign(d)*docTotals(d).subtotal, tax:a.tax+sign(d)*docTotals(d).tax}),{sub:0,tax:0});
+    const o = t(out), i = t(inn);
+    return {cols:[{h:'',t:'t'},{h:'Taxable amount',t:'m'},{h:'Tax',t:'m'}], rows:[['Output tax (sales, net of credit notes)',o.sub,o.tax],['Input tax (purchase bills)',i.sub,i.tax]], foot:['Net tax payable (output − input)','',o.tax-i.tax]};
+  }
+  if(kind==='stockval'){
+    const rows = inventoryValuationRows(base).filter(r=>r.qty>0.0001).map(r=>[itemName(r.code)+' ('+r.code+')', r.grade||'—', r.qty, r.price, r.basis, r.value]);
+    const r = withFoot([{h:'Item',t:'t'},{h:'Grade',t:'t'},{h:'Qty on hand',t:'q'},{h:'Price/unit',t:'p'},{h:'Basis',t:'t'},{h:'Value',t:'m'}],rows,[2,5]);
+    r.note='As at today: 30-day average purchase price, else last purchase price.'; return r;
+  }
+  return {cols:[],rows:[],foot:null};
+}
+function fmtCell(v,t){
+  if(v==='' || v===undefined || v===null) return '';
+  if(t==='m') return fmtMoney(v, state.settings.currency);
+  if(t==='q') return Number(v).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
+  if(t==='q0') return String(Math.round(v));
+  if(t==='p') return Number(v).toFixed(3);
+  if(t==='pc') return Number(v).toFixed(1)+'%';
+  return escapeHtml(String(v));
+}
+function reportTableHTML(rep){
+  const num = c=>c.t!=='t';
+  return `<div class="table-scroll"><table class="stack"><thead><tr>${rep.cols.map(c=>`<th class="${num(c)?'num':''}">${c.h}</th>`).join('')}</tr></thead>
+  <tbody>${rep.rows.map(r=>`<tr>${r.map((v,i)=>`<td class="${num(rep.cols[i])?'num':''}">${fmtCell(v,rep.cols[i].t)}</td>`).join('')}</tr>`).join('') || `<tr><td colspan="${rep.cols.length}" style="text-align:center;color:var(--text-faint);padding:24px;">No data in this period</td></tr>`}
+  ${rep.foot?`<tr style="font-weight:700;border-top:2px solid var(--border);">${rep.foot.map((v,i)=>`<td class="${num(rep.cols[i])?'num':''}">${fmtCell(v,rep.cols[i].t)}</td>`).join('')}</tr>`:''}</tbody></table></div>`;
+}
+function stdReportsHTML(){
+  const rep = buildReport(rptKind); const title = (REPORT_LIST.find(r=>r[0]===rptKind)||[])[1];
+  const noRange = ['debtors','creditors','stockval'].includes(rptKind);
+  return `
+  <div class="toolbar" style="flex-wrap:wrap;gap:8px;">
+    <select id="rptKind" style="min-width:260px;">${REPORT_LIST.map(r=>`<option value="${r[0]}" ${r[0]===rptKind?'selected':''}>${r[1]}</option>`).join('')}</select>
+    ${noRange?'':`<input type="date" id="rptFrom" value="${rptFrom}"> <span class="hint" style="margin:0">to</span> <input type="date" id="rptTo" value="${rptTo}">`}
+    <div style="margin-left:auto;display:flex;gap:8px;"><button class="btn" id="rptCsv">Export CSV</button><button class="btn" id="rptPrint">${icon('print')} Print</button></div>
+  </div>
+  <div class="card" style="padding:0;">
+    <div style="padding:14px 16px 4px;"><div class="card-title" style="margin:0;">${title}</div>
+    <div class="hint" style="margin-top:4px;">${state.settings.currency} documents only${noRange?'':' · '+fmtDate(rptFrom)+' – '+fmtDate(rptTo)}${rep.note?' · '+escapeHtml(rep.note):''}</div></div>
+    ${reportTableHTML(rep)}
+  </div>`;
+}
+function attachReportHandlers(){
+  const k = document.getElementById('rptKind'); if(k) k.onchange = e=>{ rptKind = e.target.value; render(); };
+  const f = document.getElementById('rptFrom'); if(f) f.onchange = e=>{ rptFrom = e.target.value || rptFrom; render(); };
+  const t = document.getElementById('rptTo'); if(t) t.onchange = e=>{ rptTo = e.target.value || rptTo; render(); };
+  const csv = document.getElementById('rptCsv'); if(csv) csv.onclick = ()=>{
+    const rep = buildReport(rptKind); const q = v=>'"'+String(v===undefined?'':v).replace(/"/g,'""')+'"';
+    const lines = [rep.cols.map(c=>q(c.h)).join(',')].concat(rep.rows.map(r=>r.map(q).join(','))); if(rep.foot) lines.push(rep.foot.map(q).join(','));
+    const blob = new Blob(['﻿'+lines.join('\n')],{type:'text/csv'}); const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = rptKind+'_'+rptFrom+'_'+rptTo+'.csv'; document.body.appendChild(a); a.click(); a.remove();
+  };
+  const pr = document.getElementById('rptPrint'); if(pr) pr.onclick = ()=>{
+    const rep = buildReport(rptKind); const s = state.settings; const title = (REPORT_LIST.find(r=>r[0]===rptKind)||[])[1];
+    openPrintWindow(`<div class="doc-paper">${printHeaderHtml('Report',[['Report',escapeHtml(title)],['Period',fmtDate(rptFrom)+' – '+fmtDate(rptTo)]])}${reportTableHTML(rep).replace('class="stack"','class="items"')}${rep.note?`<div class="notes">${escapeHtml(rep.note)}</div>`:''}</div>`, title);
+  };
+}
+
+/* ================= RUC profit calculator ================= */
+let calcDraft = null;
+function newCalcDraft(bill){
+  const it = bill && (bill.items||[]).find(i=>i.itemCode==='RUC');
+  const qty = bill ? (bill.items||[]).filter(i=>i.itemCode==='RUC').reduce((t,i)=>t+(Number(i.qty)||0),0) : 0;
+  const amt = bill ? (bill.items||[]).filter(i=>i.itemCode==='RUC').reduce((t,i)=>t+lineAmount(i),0) : 0;
+  return { id:uid(), name: bill? (bill.number+' — '+partyName(bill.partyId)) : 'New batch', billId: bill?bill.id:'',
+    buyGrams: qty||0, buyCost: amt||0, extraCost:0, rows:[{grade:'',grams:0,price:0}] };
+}
+function calcResult(c){
+  const rows = c.rows.map(r=>({...r, rev:(Number(r.grams)||0)*(Number(r.price)||0)}));
+  const sorted = rows.reduce((t,r)=>t+(Number(r.grams)||0),0), rev = rows.reduce((t,r)=>t+r.rev,0);
+  const cost = (Number(c.buyCost)||0)+(Number(c.extraCost)||0), buy = Number(c.buyGrams)||0;
+  const profit = rev-cost;
+  return { rows, sorted, rev, cost, buy, loss:buy-sorted, yieldPct: buy? sorted/buy*100:0, profit, margin: rev? profit/rev*100:0,
+    costPerG: buy? cost/buy:0, blended: sorted? rev/sorted:0, breakEven: sorted? cost/sorted:0 };
+}
+function calcHTML(){
+  if(!calcDraft) calcDraft = newCalcDraft(route.params.billId ? state.documents.find(d=>d.id===route.params.billId) : null);
+  const c = calcDraft, r = calcResult(c), base = state.settings.currency;
+  const rucBills = state.documents.filter(d=>d.type==='PINV' && !d.voided && (d.items||[]).some(i=>i.itemCode==='RUC')).sort((a,b)=>b.date.localeCompare(a.date));
+  const col = n=>n<0?'var(--danger)':'var(--success)';
+  const grades = gradesForCode('RUC');
+  const saved = state.rucCalcs.slice().sort((a,b)=>(b.savedAt||0)-(a.savedAt||0));
+  return `
+  <div class="card">
+    <div class="row">
+      <div class="field"><label>Load from RUC purchase bill</label><select id="calc_bill"><option value="">— manual —</option>${rucBills.map(b=>`<option value="${b.id}" ${b.id===c.billId?'selected':''}>${escapeHtml(b.number)} · ${escapeHtml(partyName(b.partyId))} · ${fmtDate(b.date)}</option>`).join('')}</select></div>
+      <div class="field"><label>Batch name</label><input id="calc_name" value="${escapeAttr(c.name)}"></div>
+    </div>
+    <div class="row">
+      <div class="field"><label>Grams bought</label><input id="calc_buyGrams" type="number" step="0.01" value="${c.buyGrams}"></div>
+      <div class="field"><label>Purchase cost (${base})</label><input id="calc_buyCost" type="number" step="0.01" value="${c.buyCost}"></div>
+      <div class="field"><label>Other costs — cleaning, labour, transport (${base})</label><input id="calc_extraCost" type="number" step="0.01" value="${c.extraCost}"></div>
+    </div>
+    <div class="hint">Cost per gram bought: <b>${base} ${r.costPerG.toFixed(3)}</b></div>
+  </div>
+  <div class="card" style="padding:0;">
+    <div style="padding:14px 16px 0;"><div class="card-title" style="margin:0;">Sorted grades &amp; selling price</div></div>
+    <div class="table-scroll"><table class="stack"><thead><tr><th>Grade</th><th class="num">Grams</th><th class="num">Selling price / g</th><th class="num">Revenue</th><th class="num">% of sorted</th><th></th></tr></thead>
+    <tbody>${r.rows.map((x,i)=>`<tr>
+      <td><select class="calc-grade" data-i="${i}"><option value="">—</option>${grades.map(g=>`<option ${g===x.grade?'selected':''}>${escapeHtml(g)}</option>`).join('')}${x.grade&&!grades.includes(x.grade)?`<option selected>${escapeHtml(x.grade)}</option>`:''}</select></td>
+      <td class="num"><input class="calc-grams" id="calc_g_${i}" data-i="${i}" type="number" step="0.01" value="${x.grams}" style="text-align:right"></td>
+      <td class="num"><input class="calc-price" id="calc_p_${i}" data-i="${i}" type="number" step="0.001" value="${x.price}" style="text-align:right"></td>
+      <td class="num">${fmtMoney(x.rev,base)}</td><td class="num">${r.sorted? (x.grams/r.sorted*100).toFixed(1)+'%':'—'}</td>
+      <td><button class="btn btn-sm btn-ghost calc-rm" data-i="${i}">${icon('x')}</button></td></tr>`).join('')}
+    <tr style="font-weight:700;border-top:2px solid var(--border);"><td>Total sorted</td><td class="num">${r.sorted.toFixed(2)}</td><td class="num">${r.blended.toFixed(3)} <span class="hint" style="display:inline">avg</span></td><td class="num">${fmtMoney(r.rev,base)}</td><td></td><td></td></tr></tbody></table></div>
+    <div style="padding:12px 16px;"><button class="btn btn-sm" id="calcAddRow">${icon('plus')} Add grade</button></div>
+  </div>
+  <div class="stat-grid" style="margin-top:14px;">
+    <div class="stat-card"><div class="stat-label">Total cost</div><div class="stat-value payable">${fmtMoney(r.cost,base)}</div></div>
+    <div class="stat-card"><div class="stat-label">Estimated revenue</div><div class="stat-value receivable">${fmtMoney(r.rev,base)}</div></div>
+    <div class="stat-card"><div class="stat-label">Estimated profit</div><div class="stat-value" style="color:${col(r.profit)}">${fmtMoney(r.profit,base)}</div></div>
+    <div class="stat-card"><div class="stat-label">Margin</div><div class="stat-value" style="color:${col(r.profit)}">${r.margin.toFixed(1)}%</div></div>
+  </div>
+  <div class="card" style="margin-top:14px;font-size:13.5px;">
+    <div style="display:flex;justify-content:space-between;padding:4px 0;"><span>Yield (sorted ÷ bought)</span><b>${r.yieldPct.toFixed(1)}%</b></div>
+    <div style="display:flex;justify-content:space-between;padding:4px 0;"><span>Unsorted / loss grams (bought − sorted)</span><b style="color:${r.loss<-0.005?'var(--danger)':'inherit'}">${r.loss.toFixed(2)} g${r.loss<-0.005?' — sorted more than bought!':''}</b></div>
+    <div style="display:flex;justify-content:space-between;padding:4px 0;"><span>Break-even average selling price / g (on sorted grams)</span><b>${base} ${r.breakEven.toFixed(3)}</b></div>
+    <div style="display:flex;justify-content:space-between;padding:4px 0;"><span>Profit per gram bought</span><b>${base} ${(r.buy? r.profit/r.buy:0).toFixed(3)}</b></div>
+    <div class="hint" style="margin-top:8px;">An estimate only — it assumes every sorted gram sells at the price you entered. Loss grams (moisture, impurities) are already reflected because cost is spread over fewer sellable grams.</div>
+  </div>
+  <div style="display:flex;gap:8px;margin-top:14px;flex-wrap:wrap;"><button class="btn btn-primary" id="calcSave">Save this scenario</button><button class="btn" id="calcNew">New blank</button></div>
+  ${saved.length?`<div class="card" style="padding:0;margin-top:18px;"><div style="padding:14px 16px 4px;"><div class="card-title" style="margin:0;">Saved scenarios</div></div>
+    <div class="table-scroll"><table class="stack"><thead><tr><th>Name</th><th class="num">Bought g</th><th class="num">Cost</th><th class="num">Est. profit</th><th></th></tr></thead><tbody>${saved.map(s=>{ const q=calcResult(s);
+      return `<tr><td style="font-weight:600">${escapeHtml(s.name)}</td><td class="num">${(Number(s.buyGrams)||0).toFixed(2)}</td><td class="num">${fmtMoney(q.cost,base)}</td><td class="num" style="color:${col(q.profit)}">${fmtMoney(q.profit,base)}</td>
+      <td style="text-align:right;white-space:nowrap"><button class="btn btn-sm btn-ghost" data-calc-load="${s.id}">Open</button> <button class="btn btn-sm btn-ghost" data-calc-del="${s.id}">Delete</button></td></tr>`; }).join('')}</tbody></table></div></div>`:''}`;
+}
+function attachCalcHandlers(){
+  const c = calcDraft; if(!c) return;
+  const bind = (id,key,num)=>{ const el = document.getElementById(id); if(el) el.oninput = e=>{ c[key] = num? Number(e.target.value)||0 : e.target.value; if(num) render(); }; };
+  bind('calc_name','name',false); bind('calc_buyGrams','buyGrams',true); bind('calc_buyCost','buyCost',true); bind('calc_extraCost','extraCost',true);
+  const bill = document.getElementById('calc_bill'); if(bill) bill.onchange = e=>{ const b = state.documents.find(d=>d.id===e.target.value);
+    if(b){ const n = newCalcDraft(b); c.billId=b.id; c.buyGrams=n.buyGrams; c.buyCost=n.buyCost; c.name=n.name; } else c.billId=''; render(); };
+  document.querySelectorAll('.calc-grams').forEach(el=>el.oninput = e=>{ c.rows[+el.dataset.i].grams = Number(e.target.value)||0; render(); });
+  document.querySelectorAll('.calc-price').forEach(el=>el.oninput = e=>{ c.rows[+el.dataset.i].price = Number(e.target.value)||0; render(); });
+  document.querySelectorAll('.calc-grade').forEach(el=>el.onchange = e=>{ c.rows[+el.dataset.i].grade = e.target.value; });
+  document.querySelectorAll('.calc-rm').forEach(el=>el.onclick = ()=>{ c.rows.splice(+el.dataset.i,1); if(!c.rows.length) c.rows.push({grade:'',grams:0,price:0}); render(); });
+  const add = document.getElementById('calcAddRow'); if(add) add.onclick = ()=>{ c.rows.push({grade:'',grams:0,price:0}); render(); };
+  const save = document.getElementById('calcSave'); if(save) save.onclick = async ()=>{
+    const copy = JSON.parse(JSON.stringify(c)); copy.savedAt = Date.now();
+    const i = state.rucCalcs.findIndex(x=>x.id===c.id); if(i>=0) state.rucCalcs[i]=copy; else state.rucCalcs.push(copy);
+    await saveRucCalcs(); toast('Scenario saved'); render();
+  };
+  const nw = document.getElementById('calcNew'); if(nw) nw.onclick = ()=>{ calcDraft = newCalcDraft(null); render(); };
+  document.querySelectorAll('[data-calc-load]').forEach(el=>el.onclick = ()=>{ const s = state.rucCalcs.find(x=>x.id===el.dataset.calcLoad); if(s){ calcDraft = JSON.parse(JSON.stringify(s)); render(); window.scrollTo(0,0);} });
+  document.querySelectorAll('[data-calc-del]').forEach(el=>el.onclick = async ()=>{ if(!confirm('Delete this saved scenario?')) return; state.rucCalcs = state.rucCalcs.filter(x=>x.id!==el.dataset.calcDel); await saveRucCalcs(); render(); });
+}
+async function saveRucCalcs(){ await dbSet('rucCalcs', state.rucCalcs); }
 
 /* ---------- Aging report ---------- */
 let agingTab = 'receivables';
@@ -1292,6 +1542,21 @@ function stockHTML(){
       <td class="num" style="font-weight:700;color:${r.qty<0?'var(--danger)':'var(--text)'}">${r.qty.toFixed(2)}</td>
       <td style="text-align:right;color:var(--text-faint)">View history</td>
     </tr>`).join('')}</tbody></table></div>`}
+  </div>
+  ${valuationCard()}`;
+}
+function valuationCard(){
+  const base = state.settings.currency; const rows = inventoryValuationRows(base); if(!rows.length) return '';
+  const total = rows.reduce((t,r)=>t+r.value,0);
+  return `<div class="card" style="padding:0;margin-top:14px;">
+    <div style="padding:14px 16px 4px;"><div class="card-title" style="margin:0;">Inventory valuation (${base})</div>
+    <div class="hint" style="margin-top:4px;">Per grade (colours combined). Price = average purchase price of the last 30 days; if none, the last purchase price.</div></div>
+    <div class="table-scroll"><table class="stack"><thead><tr><th>Item</th><th>Grade</th><th class="num">Qty on hand</th><th class="num">Price / unit</th><th>Basis</th><th class="num">Value</th></tr></thead>
+    <tbody>${rows.map(r=>`<tr><td style="font-weight:600">${escapeHtml(itemName(r.code))} <span class="hint" style="display:inline">(${r.code})</span></td><td>${escapeHtml(r.grade||'—')}</td>
+      <td class="num">${r.qty.toFixed(2)} ${escapeHtml(r.unit)}</td><td class="num">${r.basis==='none'?'—':r.price.toFixed(3)}</td>
+      <td>${r.basis==='none'?'<span class="hint" style="display:inline">no purchase on record</span>':r.basis+(r.basisDate?' <span class="hint" style="display:inline">('+fmtDate(r.basisDate)+')</span>':'')}</td>
+      <td class="num" style="font-weight:600">${r.qty>0.0001?fmtMoney(r.value,base):'—'}</td></tr>`).join('')}
+    <tr><td colspan="5" style="font-weight:700;text-align:right">Total inventory value</td><td class="num" style="font-weight:700">${fmtMoney(total,base)}</td></tr></tbody></table></div>
   </div>`;
 }
 
@@ -1394,6 +1659,20 @@ function settingsHTML(){
       <div class="add-chip-row"><input id="newUnit" placeholder="Add unit e.g. kg"><button class="btn btn-sm" id="addUnitBtn">Add</button></div>
     </div>
     <button class="btn btn-primary" id="saveCatalogBtn" style="margin-top:16px;">Save item catalog</button>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Admin PIN — protect risky actions</div>
+    <div class="hint" style="margin-bottom:12px;">A second PIN, different from the app PIN, asked before the actions ticked below (to stop accidental knock-offs, voids and deletions). Share it only with people who may approve these.${state.settings.adminPinHash?'':' <b>Not set yet</b> — you will be asked to create it the first time one of these actions is used, or set it here.'}</div>
+    <div class="row">
+      ${state.settings.adminPinHash?'<div class="field"><label>Current admin PIN</label><input id="apin_current" type="password" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="••••"></div>':''}
+      <div class="field"><label>New admin PIN</label><input id="apin_new" type="password" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="••••"></div>
+      <div class="field"><label>Confirm new admin PIN</label><input id="apin_confirm" type="password" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="••••"></div>
+    </div>
+    <div style="display:grid;gap:6px;margin:8px 0 14px;">
+      ${ADMIN_ACTIONS.map(([k,l])=>`<label style="display:flex;gap:8px;align-items:center;font-size:13.5px;"><input type="checkbox" class="admin-protect-cb" data-k="${k}" ${adminProtected(k)?'checked':''}> ${l}</label>`).join('')}
+    </div>
+    <button class="btn btn-primary" id="saveAdminPinBtn">Save admin PIN & protection</button>
   </div>
 
   <div class="card">
@@ -1551,8 +1830,8 @@ function openDocModal(existingId, presetType, presetPartyId, sourceDocId){
     const src = state.documents.find(d=>d.id===sourceDocId);
     if(src){ doc.partyId = src.partyId; doc.items = JSON.parse(JSON.stringify(src.items)); doc.taxRate = (type==='DO')?0:src.taxRate; doc.currency = src.currency; doc.linkedFrom = src.id; }
   }
-  if(!editing && !doc.partyId){ const relevant = state.parties.filter(p => type==='PINV'||type==='PO' ? p.type!=='customer' : p.type!=='supplier'); doc.partyId = (relevant[0]&&relevant[0].id) || ''; }
-  const relevantParties = state.parties.filter(p => (type==='PINV'||type==='PO') ? p.type!=='customer' : p.type!=='supplier');
+  if(!editing && !doc.partyId){ const relevant = sortedParties(state.parties.filter(p => type==='PINV'||type==='PO' ? p.type!=='customer' : p.type!=='supplier')); doc.partyId = (relevant[0]&&relevant[0].id) || ''; }
+  const relevantParties = sortedParties(state.parties.filter(p => (type==='PINV'||type==='PO') ? p.type!=='customer' : p.type!=='supplier'));
   const isPreDoc = type==='DO' || type==='QT' || type==='PO';
 
   const html = `
@@ -1604,7 +1883,8 @@ function openDocModal(existingId, presetType, presetPartyId, sourceDocId){
 
   if(editing){
     document.getElementById('voidDocBtn').onclick = async ()=>{
-      recordStockMovements(editing, !editing.voided ? false : true); // reverse current effect
+      if(!await requireAdminPin('voidDoc','Void / restore a document')) return;
+          recordStockMovements(editing, !editing.voided ? false : true); // reverse current effect
       editing.voided = !editing.voided;
       await Promise.all([saveDocuments(), saveStock()]);
       toast(editing.voided? 'Document voided':'Document restored'); closeModal(); render();
@@ -1685,7 +1965,8 @@ function openPartyModal(existingId){
   document.getElementById('cancelPartyBtn').onclick = closeModal;
   if(editing){
     document.getElementById('deletePartyBtn').onclick = async ()=>{
-      if(!confirm('Delete this party? Existing documents will remain but show as unlinked.')) return;
+      if(!await requireAdminPin('deleteParty','Delete a customer / supplier')) return;
+          if(!confirm('Delete this party? Existing documents will remain but show as unlinked.')) return;
       state.parties = state.parties.filter(x=>x.id!==editing.id);
       await saveParties(); toast('Party deleted'); closeModal(); render();
     };
@@ -1756,6 +2037,7 @@ function openViewModal(id, kind){
         ${canConvertPO? `<button class="btn" id="convertToPINVBtn" style="margin-right:auto">Convert to Purchase Bill</button>`:''}
         ${party&&party.email? `<a class="btn" id="emailBtn" target="_blank" rel="noopener">${icon('mail')} Email</a>`:''}
         ${party&&party.phone? `<a class="btn" id="waBtn" target="_blank" rel="noopener">${icon('whatsapp')} WhatsApp</a>`:''}
+        ${(doc.type==='PINV' && (doc.items||[]).some(i=>i.itemCode==='RUC'))? `<button class="btn" id="calcFromView">Profit calculator</button>`:''}
         <button class="btn" id="printFromView">${icon('print')} Print</button>
         <button class="btn" id="editFromView">Edit</button>
         <button class="btn btn-primary" id="closeViewBtn">Done</button>
@@ -1766,6 +2048,7 @@ function openViewModal(id, kind){
   document.getElementById('closeViewModal').onclick = closeModal;
   document.getElementById('closeViewBtn').onclick = closeModal;
   document.getElementById('editFromView').onclick = ()=>{ closeModal(); openDocModal(doc.id); };
+  const cfv = document.getElementById('calcFromView'); if(cfv) cfv.onclick = ()=>{ closeModal(); calcDraft=null; nav('calc',{billId:doc.id}); };
   document.getElementById('printFromView').onclick = ()=> printDocument(doc);
   if(canConvertDO) document.getElementById('convertBtn').onclick = ()=>{ closeModal(); openDocModal(null,'INV',doc.partyId,doc.id); };
   if(canConvertQT){
@@ -1779,6 +2062,7 @@ function openViewModal(id, kind){
     document.getElementById('recordPayBtn').onclick = async ()=>{
       const amt = Number(document.getElementById('pay_amount').value);
       if(!amt || amt<=0){ toast('Enter a valid amount'); return; }
+      if(!await requireAdminPin('singlePay','Record a payment / receipt')) return;
       const btn = document.getElementById('recordPayBtn'); btn.disabled = true; btn.textContent = 'Recording…';
       const ptype = doc.type==='INV' ? 'RCT':'PMT';
       let number;
@@ -1889,7 +2173,8 @@ function openBulkPaymentModal(partyId, kind){ // kind: 'AR' = receipts from a cu
   };
 
   document.getElementById('saveBulkPay').onclick = async ()=>{
-    const allocations = rowsForCcy().map(r=>{
+    if(!await requireAdminPin('bulkPay','Knock off bills (bulk payment)')) return;
+        const allocations = rowsForCcy().map(r=>{
       const el = document.querySelector(`.bp-alloc[data-id="${r.doc.id}"]`);
       const amt = el && !el.disabled ? Number(el.value)||0 : 0;
       return { r, amt };
@@ -1956,7 +2241,8 @@ function openPaymentDetail(id){
   document.getElementById('closePayDetail').onclick = closeModal;
   document.getElementById('donePayBtn').onclick = closeModal;
   document.getElementById('voidPayBtn').onclick = async ()=>{
-    p.voided = !p.voided;
+    if(!await requireAdminPin('voidPayment','Void / restore a payment')) return;
+        p.voided = !p.voided;
     const jobs = [savePayments()];
     if(p.linkedCashId){
       const cm = state.cashMovements.find(c=>c.id===p.linkedCashId);
@@ -2003,7 +2289,8 @@ function openCashModal(existingId){
   document.getElementById('cancelCashBtn').onclick = closeModal;
   if(editing){
     document.getElementById('voidCashBtn').onclick = async ()=>{
-      editing.voided = !editing.voided;
+      if(!await requireAdminPin('voidCash','Void / restore a cash entry')) return;
+          editing.voided = !editing.voided;
       await saveCash();
       toast(editing.voided?'Voided':'Restored'); closeModal(); render();
     };
@@ -2011,6 +2298,7 @@ function openCashModal(existingId){
   document.getElementById('saveCashBtn').onclick = async ()=>{
     const amount = Number(document.getElementById('cash_amount').value);
     if(!amount || amount<=0){ toast('Enter a valid amount'); return; }
+    if(editing && !await requireAdminPin('editCash','Edit a cash entry')) return;
     const data = {
       date: document.getElementById('cash_date').value || todayStr(),
       direction: document.getElementById('cash_dir').value,
@@ -2063,6 +2351,7 @@ function openStockAdjustModal(){
   document.getElementById('saveStockBtn').onclick = async ()=>{
     const qty = Math.abs(Number(document.getElementById('adj_qty').value)||0);
     if(!qty){ toast('Enter a quantity'); return; }
+    if(!await requireAdminPin('stockAdjust','Adjust stock manually')) return;
     const dir = document.getElementById('adj_dir').value;
     const code = document.getElementById('adj_code').value;
     const grade = document.getElementById('adj_grade').value;
@@ -2095,11 +2384,11 @@ function openSkuHistoryModal(sku){
 function openRecurringModal(existingId){
   const editing = existingId ? state.recurring.find(r=>r.id===existingId) : null;
   const r = editing ? JSON.parse(JSON.stringify(editing)) : {
-    id:uid(), partyId: (state.parties.find(p=>p.type!=='supplier')||{}).id||'', currency: state.settings.currency,
+    id:uid(), partyId: (sortedParties(state.parties.filter(p=>p.type!=='supplier'))[0]||{}).id||'', currency: state.settings.currency,
     items:[{desc:'',qty:1,price:0,discount:0,discountType:'abs',unit:'g',_autoDesc:true}], taxRate: state.settings.taxRate,
     frequency:'monthly', startDate: todayStr(), nextRunDate: todayStr(), active:true, notes:'',
   };
-  const customers = state.parties.filter(p=>p.type!=='supplier');
+  const customers = sortedParties(state.parties.filter(p=>p.type!=='supplier'));
   const html = `<div class="modal-overlay" id="recurModalOverlay"><div class="modal wide">
     <div class="modal-head"><div class="modal-title">${editing?'Edit recurring invoice':'New recurring invoice'}</div><button class="icon-btn" id="closeRecurModal">${icon('x')}</button></div>
     <div class="modal-body">
@@ -2186,14 +2475,20 @@ async function runRecurringCheck(){
 const PRINT_CSS = `
   *{box-sizing:border-box;}
   body{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Inter",system-ui,sans-serif;color:#1c1c1e;margin:0;}
-  .doc-paper{padding:40px 46px;font-size:13px;}
-  .doc-paper-head{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:30px;}
-  .doc-paper h1{font-size:22px;margin:0 0 4px;letter-spacing:-0.01em;}
-  .doc-paper .co-name{font-size:16px;font-weight:700;margin-bottom:4px;}
+  @page{size:A4;margin:12mm;}
+  *{-webkit-print-color-adjust:exact;print-color-adjust:exact;}
+  .doc-paper{padding:28px 34px;font-size:13px;max-width:210mm;margin:0 auto;}
+  .doc-paper-head{display:flex;justify-content:space-between;align-items:flex-start;gap:24px;padding-bottom:18px;margin-bottom:22px;border-bottom:2px solid #3B5BDB;}
+  .doc-brand{display:flex;gap:12px;align-items:flex-start;flex:1 1 auto;min-width:0;}
+  .doc-logo{width:46px;height:46px;flex:none;border-radius:10px;background:#3B5BDB;padding:9px;box-sizing:border-box;}
+  .doc-title-block{flex:none;text-align:right;}
+  .doc-paper h1{font-size:30px;line-height:1.05;margin:0 0 10px;letter-spacing:.04em;text-transform:uppercase;color:#3B5BDB;white-space:nowrap;}
+  .doc-paper .co-name{font-size:17px;font-weight:700;margin-bottom:4px;line-height:1.25;}
   .doc-paper .co-detail{font-size:12px;color:#555;line-height:1.5;}
-  .doc-meta-table{font-size:12.5px;}
-  .doc-meta-table td{padding:2px 0;}
-  .doc-meta-table td:first-child{color:#777;padding-right:14px;}
+  .doc-meta-table{font-size:13px;margin-left:auto;border-collapse:collapse;}
+  .doc-meta-table td{padding:2px 0;white-space:nowrap;text-align:right;}
+  .doc-meta-table td:first-child{color:#777;padding-right:16px;}
+  .doc-meta-table td.v{font-weight:700;}
   .doc-paper table.items{width:100%;border-collapse:collapse;margin:18px 0;}
   .doc-paper table.items th{text-align:left;font-size:11px;color:#777;border-bottom:1.5px solid #222;padding:6px 8px;}
   .doc-paper table.items td{padding:8px;border-bottom:1px solid #eee;font-size:12.5px;}
@@ -2207,8 +2502,10 @@ const PRINT_CSS = `
   @media (max-width:640px){
     .doc-paper{padding:18px 14px;}
     .doc-paper-head{flex-direction:column;gap:16px;}
-    .doc-paper-head > div:last-child{text-align:left !important;}
-    .doc-paper-head .doc-meta-table{margin-left:0 !important;}
+    .doc-title-block{text-align:left;}
+    .doc-paper-head .doc-meta-table{margin-left:0;}
+    .doc-paper-head .doc-meta-table td{text-align:left;}
+    .doc-paper h1{font-size:24px;}
     .doc-paper table.items{display:block;overflow-x:auto;}
     .doc-paper .totals{width:100%;}
   }
@@ -2230,25 +2527,22 @@ function openPrintWindow(bodyHtml, title){
   w.document.close();
   w.focus();
 }
+function printHeaderHtml(title, metaRows, extraCo){
+  const s = state.settings;
+  const meta = (metaRows||[]).filter(Boolean).map(r=>`<tr><td>${r[0]}</td><td class="v">${r[1]}</td></tr>`).join('');
+  return `<div class="doc-paper-head">
+    <div class="doc-brand">
+      <div class="doc-logo">${logoSVG('#fff')}</div>
+      <div><div class="co-name">${escapeHtml(s.companyName)}</div>
+      <div class="co-detail">${escapeHtml(s.address)}<br>${escapeHtml(s.phone)} · ${escapeHtml(s.email)}${extraCo||''}</div></div>
+    </div>
+    <div class="doc-title-block"><h1>${title}</h1><table class="doc-meta-table">${meta}</table></div>
+  </div>`;
+}
 function printDocument(doc){
   const s = state.settings; const party = partyById(doc.partyId); const t = docTotals(doc); const ccy = docCurrency(doc);
   const bodyHtml = `<div class="doc-paper">
-    <div class="doc-paper-head">
-      <div style="display:flex;gap:10px;align-items:flex-start;">
-        <div style="width:34px;height:34px;border-radius:8px;background:#3B5BDB;display:flex;align-items:center;justify-content:center;padding:6px;box-sizing:border-box;flex:none;">${logoSVG('#fff')}</div>
-        <div><div class="co-name">${escapeHtml(s.companyName)}</div>
-        <div class="co-detail">${escapeHtml(s.address)}<br>${escapeHtml(s.phone)} · ${escapeHtml(s.email)}<br>${escapeHtml(s.regNoNew)} ${s.regNoOld?'/ '+escapeHtml(s.regNoOld):''}</div></div>
-      </div>
-      <div style="text-align:right;">
-        <h1>${DOC_LABELS[doc.type]}</h1>
-        <table class="doc-meta-table" style="margin-left:auto;">
-          <tr><td>Number</td><td style="font-weight:700">${doc.number}</td></tr>
-          <tr><td>Date</td><td>${fmtDate(doc.date)}</td></tr>
-          ${doc.dueDate?`<tr><td>Due</td><td>${fmtDate(doc.dueDate)}</td></tr>`:''}
-          <tr><td>Currency</td><td>${ccy}</td></tr>
-        </table>
-      </div>
-    </div>
+    ${printHeaderHtml(DOC_LABELS[doc.type], [['Number',escapeHtml(doc.number)],['Date',fmtDate(doc.date)], doc.dueDate?['Due',fmtDate(doc.dueDate)]:null, ['Currency',ccy]], `<br>${escapeHtml(s.regNoNew)} ${s.regNoOld?'/ '+escapeHtml(s.regNoOld):''}`)}
     <div class="party-block"><div class="party-label">${(doc.type==='PINV'||doc.type==='PO')?'Supplier':'Bill to'}</div>
       <div style="font-weight:700;">${escapeHtml(party?party.name:'')}</div><div>${escapeHtml(party?party.address||'':'')}</div>
       ${party&&(party.regNoNew||party.regNoOld)? `<div>${escapeHtml(party.regNoNew||'')} ${party.regNoOld?'/ '+escapeHtml(party.regNoOld):''}</div>`:''}</div>
@@ -2281,18 +2575,66 @@ function printSoaSection(partyId, kind, title){
 function printSOA(partyId){
   const s = state.settings; const party = partyById(partyId);
   const bodyHtml = `<div class="doc-paper">
-    <div class="doc-paper-head">
-      <div style="display:flex;gap:10px;align-items:flex-start;">
-        <div style="width:34px;height:34px;border-radius:8px;background:#3B5BDB;display:flex;align-items:center;justify-content:center;padding:6px;box-sizing:border-box;flex:none;">${logoSVG('#fff')}</div>
-        <div><div class="co-name">${escapeHtml(s.companyName)}</div><div class="co-detail">${escapeHtml(s.address)}<br>${escapeHtml(s.phone)} · ${escapeHtml(s.email)}</div></div>
-      </div>
-      <div style="text-align:right;"><h1>Statement of Account</h1><div class="doc-meta-table">As at ${fmtDate(todayStr())}</div></div>
-    </div>
+    ${printHeaderHtml('Statement', [['Account',escapeHtml(party.name)],['As at',fmtDate(todayStr())]])}
     <div class="party-block"><div class="party-label">Account</div><div style="font-weight:700;">${escapeHtml(party.name)}</div><div>${escapeHtml(party.address||'')}</div></div>
     ${printSoaSection(partyId, 'AR', 'Receivable ledger (they owe you)')}
     ${printSoaSection(partyId, 'AP', 'Payable ledger (you owe them)')}
   </div>`;
   openPrintWindow(bodyHtml, party.name+' — Statement of Account');
+}
+
+/* ================= Admin PIN (confirmation for risky actions) ================= */
+const ADMIN_ACTIONS = [
+  ['bulkPay','Knock off bills (bulk payment in SOA)'],
+  ['singlePay','Record a single payment / receipt on a bill'],
+  ['voidDoc','Void / restore a document'],
+  ['voidPayment','Void / restore a payment or receipt'],
+  ['voidCash','Void / restore a cash movement'],
+  ['editCash','Edit an existing cash movement'],
+  ['deleteParty','Delete a customer / supplier'],
+  ['stockAdjust','Manual stock adjustment']
+];
+function adminProtected(key){ const m = state.settings.adminProtect||{}; return m[key]!==false; }
+// Resolves true when allowed to continue. Asks for the admin PIN (or to create one the first time).
+function requireAdminPin(key, label){
+  if(!adminProtected(key)) return Promise.resolve(true);
+  const hasPin = !!state.settings.adminPinHash;
+  return new Promise(resolve=>{
+    const old = document.getElementById('adminPinRoot'); if(old) old.remove();
+    const root = document.createElement('div'); root.id='adminPinRoot';
+    root.innerHTML = `<div class="modal-overlay" style="z-index:3000;">
+      <div class="modal" style="max-width:360px;">
+        <div class="modal-head"><div class="modal-title">${icon('lock')} Admin PIN required</div></div>
+        <div class="modal-body">
+          <div class="hint" style="margin-bottom:12px;">${escapeHtml(label||'This action')}${hasPin?'':' — no admin PIN is set yet. Create one now (4 digits). Keep it to yourself or a trusted manager.'}</div>
+          <div class="field"><label>${hasPin?'Admin PIN':'New admin PIN'}</label><input id="ap_pin" type="password" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="••••" style="letter-spacing:.4em;text-align:center;font-size:20px;"></div>
+          ${hasPin?'':'<div class="field"><label>Confirm admin PIN</label><input id="ap_pin2" type="password" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="••••" style="letter-spacing:.4em;text-align:center;font-size:20px;"></div>'}
+          <div id="ap_err" style="color:#c92a2a;font-size:12.5px;min-height:18px;"></div>
+        </div>
+        <div class="modal-foot"><button class="btn" id="ap_cancel">Cancel</button><button class="btn btn-primary" id="ap_ok">${hasPin?'Confirm':'Set PIN & continue'}</button></div>
+      </div></div>`;
+    document.body.appendChild(root);
+    const done = v=>{ root.remove(); resolve(v); };
+    const pinEl = document.getElementById('ap_pin'); setTimeout(()=>pinEl.focus(),30);
+    const err = m=>{ document.getElementById('ap_err').textContent = m; };
+    const submit = async ()=>{
+      const pin = pinEl.value;
+      if(!/^\d{4}$/.test(pin)){ err('Enter 4 digits'); return; }
+      if(hasPin){
+        const h = await hashPin(pin, state.settings.adminPinSalt);
+        if(h!==state.settings.adminPinHash){ err('Wrong admin PIN'); pinEl.value=''; pinEl.focus(); return; }
+        done(true);
+      } else {
+        if(pin!==document.getElementById('ap_pin2').value){ err('PINs do not match'); return; }
+        const salt = uid()+uid();
+        state.settings.adminPinSalt = salt; state.settings.adminPinHash = await hashPin(pin, salt);
+        await saveSettings(); toast('Admin PIN set'); done(true);
+      }
+    };
+    document.getElementById('ap_ok').onclick = submit;
+    document.getElementById('ap_cancel').onclick = ()=>done(false);
+    root.addEventListener('keydown',e=>{ if(e.key==='Enter') submit(); if(e.key==='Escape') done(false); });
+  });
 }
 
 /* ================= Modal infra ================= */
@@ -2335,6 +2677,7 @@ function attachGlobalHandlers(){
 
   document.querySelectorAll('[data-void-cash]').forEach(el=>el.addEventListener('click', async ()=>{
     const m = state.cashMovements.find(x=>x.id===el.dataset.voidCash); if(!m) return;
+    if(!await requireAdminPin('voidCash','Void / restore a cash entry')) return;
     m.voided = !m.voided; await saveCash(); toast(m.voided?'Voided':'Restored'); render();
   }));
   document.querySelectorAll('[data-edit-cash]').forEach(el=>el.addEventListener('click', ()=>openCashModal(el.dataset.editCash)));
@@ -2359,9 +2702,9 @@ function attachGlobalHandlers(){
   const fCashMethod=document.getElementById('fCashMethod'); if(fCashMethod) fCashMethod.onchange=e=>{cashMethodFilter=e.target.value; render();};
 
   const soaSel = document.getElementById('soaPartySelect'); if(soaSel) soaSel.onchange=e=>nav('soa',{partyId:e.target.value});
-  const printSoaBtn = document.getElementById('printSoaBtn'); if(printSoaBtn) printSoaBtn.onclick=()=>printSOA(route.params.partyId || state.parties[0].id);
-  const bulkPayArBtn = document.getElementById('bulkPayArBtn'); if(bulkPayArBtn) bulkPayArBtn.onclick=()=>openBulkPaymentModal(route.params.partyId || state.parties[0].id, 'AR');
-  const bulkPayApBtn = document.getElementById('bulkPayApBtn'); if(bulkPayApBtn) bulkPayApBtn.onclick=()=>openBulkPaymentModal(route.params.partyId || state.parties[0].id, 'AP');
+  const printSoaBtn = document.getElementById('printSoaBtn'); if(printSoaBtn) printSoaBtn.onclick=()=>printSOA(route.params.partyId || defaultSoaPartyId());
+  const bulkPayArBtn = document.getElementById('bulkPayArBtn'); if(bulkPayArBtn) bulkPayArBtn.onclick=()=>openBulkPaymentModal(route.params.partyId || defaultSoaPartyId(), 'AR');
+  const bulkPayApBtn = document.getElementById('bulkPayApBtn'); if(bulkPayApBtn) bulkPayApBtn.onclick=()=>openBulkPaymentModal(route.params.partyId || defaultSoaPartyId(), 'AP');
 
   const saveCompanyBtn = document.getElementById('saveCompanyBtn');
   if(saveCompanyBtn) saveCompanyBtn.onclick = async ()=>{
@@ -2386,15 +2729,15 @@ function attachGlobalHandlers(){
   // item catalog editing (settings page) — edits are staged in state.settings.itemCatalog directly, saved via button
   const addCodeBtn = document.getElementById('addCodeBtn');
   if(addCodeBtn) addCodeBtn.onclick = ()=>{ state.settings.itemCatalog.codes.push({code:'',name:''}); render(); nav('settings'); };
-  document.querySelectorAll('[data-rm-code]').forEach(el=>el.addEventListener('click',()=>{ state.settings.itemCatalog.codes.splice(+el.dataset.rmCode,1); render(); }));
-  document.querySelectorAll('.code-code').forEach(el=>el.addEventListener('input',e=>{ state.settings.itemCatalog.codes[+e.target.dataset.codeI].code = e.target.value; }));
-  document.querySelectorAll('.code-name').forEach(el=>el.addEventListener('input',e=>{ state.settings.itemCatalog.codes[+e.target.dataset.codeI].name = e.target.value; }));
+  document.querySelectorAll('[data-rm-code]').forEach(el=>el.addEventListener('click',()=>{ state.settings.itemCatalog.codes.splice(+el.dataset.rmCode,1); commitSettings(); }));
+  document.querySelectorAll('.code-code').forEach(el=>{ el.addEventListener('input',e=>{ state.settings.itemCatalog.codes[+e.target.dataset.codeI].code = e.target.value; }); el.addEventListener('change',()=>saveSettings()); });
+  document.querySelectorAll('.code-name').forEach(el=>{ el.addEventListener('input',e=>{ state.settings.itemCatalog.codes[+e.target.dataset.codeI].name = e.target.value; }); el.addEventListener('change',()=>saveSettings()); });
 
   function chipAdd(inputId, arrKey){
     const el = document.getElementById(inputId); if(!el) return;
     const v = el.value.trim().toUpperCase();
     if(v && !state.settings.itemCatalog[arrKey].includes(v)) state.settings.itemCatalog[arrKey].push(v);
-    render();
+    commitSettings();
   }
   const addColorBtn = document.getElementById('addColorBtn'); if(addColorBtn) addColorBtn.onclick = ()=>chipAdd('newColor','colors');
   const addUnitBtn = document.getElementById('addUnitBtn'); if(addUnitBtn) addUnitBtn.onclick = ()=>chipAdd('newUnit','units');
@@ -2405,18 +2748,19 @@ function attachGlobalHandlers(){
     if(!v) return;
     if(!state.settings.itemCatalog.gradesByCode[code]) state.settings.itemCatalog.gradesByCode[code] = [];
     if(!state.settings.itemCatalog.gradesByCode[code].includes(v)) state.settings.itemCatalog.gradesByCode[code].push(v);
-    render();
+    commitSettings();
   }));
   document.querySelectorAll('[data-rm-grade]').forEach(el=>el.addEventListener('click',()=>{
     const code = el.dataset.rmGrade, i = +el.dataset.rmGradeI;
     if(state.settings.itemCatalog.gradesByCode[code]) state.settings.itemCatalog.gradesByCode[code].splice(i,1);
-    render();
+    commitSettings();
   }));
-  document.querySelectorAll('[data-rm-color]').forEach(el=>el.addEventListener('click',()=>{ state.settings.itemCatalog.colors.splice(+el.dataset.rmColor,1); render(); }));
-  document.querySelectorAll('[data-rm-unit]').forEach(el=>el.addEventListener('click',()=>{ state.settings.itemCatalog.units.splice(+el.dataset.rmUnit,1); render(); }));
+  document.querySelectorAll('[data-rm-color]').forEach(el=>el.addEventListener('click',()=>{ state.settings.itemCatalog.colors.splice(+el.dataset.rmColor,1); commitSettings(); }));
+  document.querySelectorAll('[data-rm-unit]').forEach(el=>el.addEventListener('click',()=>{ state.settings.itemCatalog.units.splice(+el.dataset.rmUnit,1); commitSettings(); }));
   const saveCatalogBtn = document.getElementById('saveCatalogBtn');
   if(saveCatalogBtn) saveCatalogBtn.onclick = async ()=>{ await saveSettings(); toast('Item catalog saved'); render(); };
 
+  attachReportHandlers(); attachCalcHandlers();
   const lockBtn = document.getElementById('lockBtn'); if(lockBtn) lockBtn.onclick = lockApp;
   const lockNowBtn = document.getElementById('lockNowBtn'); if(lockNowBtn) lockNowBtn.onclick = lockApp;
   const changePinBtn = document.getElementById('changePinBtn');
@@ -2435,23 +2779,41 @@ function attachGlobalHandlers(){
     toast('PIN changed'); render();
   };
 
+  const saveAdminPinBtn = document.getElementById('saveAdminPinBtn');
+  if(saveAdminPinBtn) saveAdminPinBtn.onclick = async ()=>{
+    const n1 = val('apin_new'), n2 = val('apin_confirm');
+    if(n1 || n2){
+      if(!/^\d{4}$/.test(n1)){ toast('Admin PIN must be exactly 4 digits'); return; }
+      if(n1!==n2){ toast('Admin PINs do not match'); return; }
+      if(state.settings.adminPinHash){
+        const ch = await hashPin(val('apin_current'), state.settings.adminPinSalt);
+        if(ch!==state.settings.adminPinHash){ toast('Current admin PIN is incorrect'); return; }
+      }
+      const salt = uid()+uid(); state.settings.adminPinSalt = salt; state.settings.adminPinHash = await hashPin(n1, salt);
+    }
+    const prot = {}; document.querySelectorAll('.admin-protect-cb').forEach(cb=>{ prot[cb.dataset.k] = cb.checked; });
+    state.settings.adminProtect = prot;
+    await saveSettings(); toast('Admin PIN settings saved'); render();
+  };
+
   const addMethodBtn = document.getElementById('addMethodBtn');
   if(addMethodBtn) addMethodBtn.onclick = ()=>{
     const el = document.getElementById('newMethod'); if(!el) return;
     const v = el.value.trim(); if(!v) return;
     if(!state.settings.paymentMethods) state.settings.paymentMethods = paymentMethods().slice();
     if(!state.settings.paymentMethods.includes(v)) state.settings.paymentMethods.push(v);
-    render();
+    commitSettings();
   };
   document.querySelectorAll('[data-rm-method]').forEach(el=>el.addEventListener('click',()=>{
     if(!state.settings.paymentMethods) state.settings.paymentMethods = paymentMethods().slice();
     state.settings.paymentMethods.splice(+el.dataset.rmMethod,1);
-    render();
+    commitSettings();
   }));
   document.querySelectorAll('.cash-method-cb').forEach(el=>el.addEventListener('change',()=>{
     const list = new Set(state.settings.cashMethods || ['Cash']);
     if(el.checked) list.add(el.dataset.method); else list.delete(el.dataset.method);
     state.settings.cashMethods = [...list];
+    saveSettings();
   }));
   const saveMethodsBtn = document.getElementById('saveMethodsBtn');
   if(saveMethodsBtn) saveMethodsBtn.onclick = async ()=>{ await saveSettings(); toast('Payment methods saved'); render(); };
@@ -2480,6 +2842,7 @@ async function reloadKey(key){
   else if(key==='stockMovements') state.stockMovements = val || [];
   else if(key==='recurring') state.recurring = val || [];
   else if(key==='cashMovements') state.cashMovements = val || [];
+  else if(key==='rucCalcs') state.rucCalcs = val || [];
 }
 function subscribeRealtime(){
   try{
