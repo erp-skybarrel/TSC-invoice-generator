@@ -1850,9 +1850,15 @@ function openDocModal(existingId, presetType, presetPartyId, sourceDocId){
   };
   if(sourceDocId){
     const src = state.documents.find(d=>d.id===sourceDocId);
-    if(src){ doc.partyId = src.partyId; doc.items = JSON.parse(JSON.stringify(src.items)); doc.taxRate = (type==='DO')?0:src.taxRate; doc.currency = src.currency; doc.linkedFrom = src.id; }
+    if(src && src.type==='PINV'){
+      // Purchase bill → sales document: copy exactly what was bought (code, grade, colour, qty, unit) so stock matches;
+      // the buying price is NOT carried over — enter the selling price. Customer is chosen by you.
+      doc.partyId = '';
+      doc.items = JSON.parse(JSON.stringify(src.items)).map(it=>({...it, price:0, discount:0, discountType:'abs'}));
+      doc.taxRate = (type==='DO'||type==='QT')?0:state.settings.taxRate; doc.currency = src.currency; doc.linkedFrom = src.id; doc._fromBill = src.number;
+    } else if(src){ doc.partyId = src.partyId; doc.items = JSON.parse(JSON.stringify(src.items)); doc.taxRate = (type==='DO')?0:src.taxRate; doc.currency = src.currency; doc.linkedFrom = src.id; }
   }
-  if(!editing && !doc.partyId){ const relevant = sortedParties(state.parties.filter(p => type==='PINV'||type==='PO' ? p.type!=='customer' : p.type!=='supplier')); doc.partyId = (relevant[0]&&relevant[0].id) || ''; }
+  if(!editing && !doc.partyId && !doc._fromBill){ const relevant = sortedParties(state.parties.filter(p => type==='PINV'||type==='PO' ? p.type!=='customer' : p.type!=='supplier')); doc.partyId = (relevant[0]&&relevant[0].id) || ''; }
   const relevantParties = sortedParties(state.parties.filter(p => (type==='PINV'||type==='PO') ? p.type!=='customer' : p.type!=='supplier'));
   const isPreDoc = type==='DO' || type==='QT' || type==='PO';
 
@@ -1864,6 +1870,7 @@ function openDocModal(existingId, presetType, presetPartyId, sourceDocId){
         <button class="icon-btn" id="closeDocModal">${icon('x')}</button>
       </div>
       <div class="modal-body">
+        ${doc._fromBill?`<div class="hint" style="background:var(--surface-2,#f3f4f6);padding:10px 12px;border-radius:8px;margin-bottom:12px;">Copied from purchase bill <b>${escapeHtml(doc._fromBill)}</b> — item, grade, colour and quantity are carried over so stock stays matched. <b>Select the customer and enter the selling price.</b></div>`:''}
         <div class="row">
           <div class="field"><label>Document type</label>
             <select id="d_type" disabled><option value="${type}">${DOC_LABELS[type]}</option></select>
@@ -1871,7 +1878,7 @@ function openDocModal(existingId, presetType, presetPartyId, sourceDocId){
           <div class="field"><label>${(type==='PINV'||type==='PO')?'Supplier':'Party'}</label>
             <select id="d_party">
               ${relevantParties.length===0? '<option value="">No parties yet — add one first</option>' :
-                relevantParties.map(p=>`<option value="${p.id}" ${p.id===doc.partyId?'selected':''}>${escapeHtml(p.name)}</option>`).join('')}
+                (doc.partyId? '' : '<option value="">— Select customer —</option>')+relevantParties.map(p=>`<option value="${p.id}" ${p.id===doc.partyId?'selected':''}>${escapeHtml(p.name)}</option>`).join('')}
             </select>
           </div>
           <div class="field"><label>Currency</label>
@@ -1915,8 +1922,16 @@ function openDocModal(existingId, presetType, presetPartyId, sourceDocId){
 
   document.getElementById('saveDocBtn').onclick = async ()=>{
     const partySel = document.getElementById('d_party');
-    if(!partySel.value){ toast('Add a customer/supplier first'); return; }
+    if(!partySel.value){ toast(doc._fromBill ? 'Select the customer first' : 'Add a customer/supplier first'); return; }
     doc.partyId = partySel.value;
+    if(doc._fromBill && (doc.items||[]).some(it=>!(Number(it.price)>0)) && !confirm('Some lines still have a selling price of 0. Save anyway?')) return;
+    if(doc._fromBill){
+      const src = state.documents.find(d=>d.id===doc.linkedFrom);
+      const have = new Set(((src&&src.items)||[]).map(i=>skuKey(i.itemCode,i.grade,i.color)));
+      const diff = (doc.items||[]).filter(i=>!have.has(skuKey(i.itemCode,i.grade,i.color)));
+      if(diff.length && !confirm('Stock warning: '+diff.map(i=>(i.desc||i.itemCode||'item')).join(', ')+' differs from what was bought on '+doc._fromBill+' (item / grade / colour). The purchased stock will stay in the system and this item will go negative. Save anyway?')) return;
+    }
+    delete doc._fromBill;
     doc.currency = document.getElementById('d_currency').value;
     doc.date = document.getElementById('d_date').value || todayStr();
     doc.dueDate = document.getElementById('d_due').value;
@@ -2057,6 +2072,7 @@ function openViewModal(id, kind){
         ${canConvertDO? `<button class="btn" id="convertBtn" style="margin-right:auto">Convert to Invoice</button>`:''}
         ${canConvertQT? `<button class="btn" id="convertToDOBtn" style="margin-right:6px;">Convert to Delivery Order</button><button class="btn" id="convertToINVBtn" style="margin-right:auto">Convert to Invoice</button>`:''}
         ${canConvertPO? `<button class="btn" id="convertToPINVBtn" style="margin-right:auto">Convert to Purchase Bill</button>`:''}
+        ${(doc.type==='PINV' && !doc.voided)? `<button class="btn" id="pinvToDOBtn" style="margin-right:6px;">Create Delivery Order</button><button class="btn" id="pinvToINVBtn" style="margin-right:auto">Create Invoice</button>`:''}
         ${party&&party.email? `<a class="btn" id="emailBtn" target="_blank" rel="noopener">${icon('mail')} Email</a>`:''}
         ${party&&party.phone? `<a class="btn" id="waBtn" target="_blank" rel="noopener">${icon('whatsapp')} WhatsApp</a>`:''}
         ${(doc.type==='PINV' && (doc.items||[]).some(i=>i.itemCode==='RUC'))? `<button class="btn" id="calcFromView">Profit calculator</button>`:''}
@@ -2077,6 +2093,7 @@ function openViewModal(id, kind){
     document.getElementById('convertToDOBtn').onclick = ()=>{ closeModal(); openDocModal(null,'DO',doc.partyId,doc.id); };
     document.getElementById('convertToINVBtn').onclick = ()=>{ closeModal(); openDocModal(null,'INV',doc.partyId,doc.id); };
   }
+  if(doc.type==='PINV' && !doc.voided){ document.getElementById('pinvToINVBtn').onclick = ()=>{ closeModal(); openDocModal(null,'INV',null,doc.id); }; document.getElementById('pinvToDOBtn').onclick = ()=>{ closeModal(); openDocModal(null,'DO',null,doc.id); }; }
   if(canConvertPO) document.getElementById('convertToPINVBtn').onclick = ()=>{ closeModal(); openDocModal(null,'PINV',doc.partyId,doc.id); };
   const emailBtn = document.getElementById('emailBtn'); if(emailBtn) emailBtn.href = emailDocLink(doc);
   const waBtn = document.getElementById('waBtn'); if(waBtn) waBtn.href = whatsappDocLink(doc);
