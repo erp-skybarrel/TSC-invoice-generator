@@ -1852,9 +1852,9 @@ function openDocModal(existingId, presetType, presetPartyId, sourceDocId){
     const src = state.documents.find(d=>d.id===sourceDocId);
     if(src && src.type==='PINV'){
       // Purchase bill → sales document: copy exactly what was bought (code, grade, colour, qty, unit) so stock matches;
-      // the buying price is NOT carried over — enter the selling price. Customer is chosen by you.
+      // the buying price is copied as a starting point — amend it to the selling price. Customer is chosen by you.
       doc.partyId = '';
-      doc.items = JSON.parse(JSON.stringify(src.items)).map(it=>({...it, price:0, discount:0, discountType:'abs'}));
+      doc.items = JSON.parse(JSON.stringify(src.items)).map(it=>({...it, discount:0, discountType:'abs'}));
       doc.taxRate = (type==='DO'||type==='QT')?0:state.settings.taxRate; doc.currency = src.currency; doc.linkedFrom = src.id; doc._fromBill = src.number;
     } else if(src){ doc.partyId = src.partyId; doc.items = JSON.parse(JSON.stringify(src.items)); doc.taxRate = (type==='DO')?0:src.taxRate; doc.currency = src.currency; doc.linkedFrom = src.id; }
   }
@@ -1870,7 +1870,7 @@ function openDocModal(existingId, presetType, presetPartyId, sourceDocId){
         <button class="icon-btn" id="closeDocModal">${icon('x')}</button>
       </div>
       <div class="modal-body">
-        ${doc._fromBill?`<div class="hint" style="background:var(--surface-2,#f3f4f6);padding:10px 12px;border-radius:8px;margin-bottom:12px;">Copied from purchase bill <b>${escapeHtml(doc._fromBill)}</b> — item, grade, colour and quantity are carried over so stock stays matched. <b>Select the customer and enter the selling price.</b></div>`:''}
+        ${doc._fromBill?`<div class="hint" style="background:var(--surface-2,#f3f4f6);padding:10px 12px;border-radius:8px;margin-bottom:12px;">Copied from purchase bill <b>${escapeHtml(doc._fromBill)}</b> — item, grade, colour, quantity and the <b>purchase unit price</b> are carried over. <b>Select the customer and amend the price to your selling price.</b></div>`:''}
         <div class="row">
           <div class="field"><label>Document type</label>
             <select id="d_type" disabled><option value="${type}">${DOC_LABELS[type]}</option></select>
@@ -1924,7 +1924,7 @@ function openDocModal(existingId, presetType, presetPartyId, sourceDocId){
     const partySel = document.getElementById('d_party');
     if(!partySel.value){ toast(doc._fromBill ? 'Select the customer first' : 'Add a customer/supplier first'); return; }
     doc.partyId = partySel.value;
-    if(doc._fromBill && (doc.items||[]).some(it=>!(Number(it.price)>0)) && !confirm('Some lines still have a selling price of 0. Save anyway?')) return;
+    if(doc._fromBill && (doc.items||[]).some(it=>!(Number(it.price)>0)) && !confirm('Some lines still have a price of 0. Save anyway?')) return;
     if(doc._fromBill){
       const src = state.documents.find(d=>d.id===doc.linkedFrom);
       const have = new Set(((src&&src.items)||[]).map(i=>skuKey(i.itemCode,i.grade,i.color)));
